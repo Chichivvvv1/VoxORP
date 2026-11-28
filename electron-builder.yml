@@ -9,6 +9,11 @@ files:
   - public/pwa-192x192.png
   - public/pwa-512x512.png
   - public/icon.svg
+  - "!node_modules/@rolldown/**/*"
+  - "!node_modules/vite/**/*"
+  - "!node_modules/@tailwindcss/**/*"
+  - "!node_modules/esbuild/**/*"
+  - "!node_modules/typescript/**/*"
 extraMetadata:
   main: electron/main.cjs
 publish:
@@ -20,10 +25,12 @@ mac:
   target:
     - target: dmg
       arch:
-        - universal
+        - arm64
+        - x64
     - target: zip
       arch:
-        - universal
+        - arm64
+        - x64
   extendInfo:
     NSMicrophoneUsageDescription: VoxLink PTT a besoin du microphone pour vos transmissions vocales en direct.
 win:
