@@ -28,6 +28,9 @@ files:
   - "!node_modules/express/**/*"
   - "!node_modules/ws/**/*"
   - "!node_modules/@google/**/*"
+  - "!node_modules/firebase/**/*"
+  - "!node_modules/@firebase/**/*"
+  - "!node_modules/eslint/**/*"
 extraMetadata:
   main: electron/main.cjs
 publish:

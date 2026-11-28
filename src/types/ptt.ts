@@ -2,6 +2,8 @@ export type PlatformKind = 'android' | 'chromeos' | 'windows' | 'linux' | 'macos
 
 export type PttTriggerMode = 'hold' | 'toggle';
 
+export type ChannelRole = 'creator' | 'admin' | 'member';
+
 export interface PttKeybinding {
   code: string;
   label: string;
@@ -12,11 +14,58 @@ export interface PttKeybinding {
   mouseButton?: number; // e.g., 3 or 4 for side mouse buttons
 }
 
+export interface UserProfile {
+  uid: string;
+  displayName: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface UserAccount {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: 'user' | 'admin';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface SavedChannel {
+  channelId: string;
+  name: string;
+  frequency: string;
+  description: string;
+  addedAt?: unknown;
+}
+
+export interface HiddenChannelDoc {
+  id: string;
+  name: string;
+  frequency: string;
+  description: string;
+  creatorId: string;
+  creatorName: string;
+  topicKey: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ChannelMember {
+  uid: string;
+  displayName: string;
+  role: ChannelRole;
+  joinedAt?: unknown;
+  updatedAt?: unknown;
+}
+
 export interface ChannelSummary {
   id: string;
   name: string;
   frequency: string;
   description: string;
+  topicKey?: string;
+  creatorId?: string;
+  creatorName?: string;
   memberCount: number;
   activeSpeakerId: string | null;
   activeSpeakerName: string | null;

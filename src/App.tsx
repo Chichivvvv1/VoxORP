@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { collection, doc, onSnapshot } from 'firebase/firestore';
 import {
   Radio,
   Users,
@@ -9,6 +11,7 @@ import {
   Volume2,
   VolumeX,
   Plus,
+  Search,
   Play,
   Square,
   ExternalLink,
@@ -18,6 +21,10 @@ import {
   UserCheck,
   RefreshCw,
   Headphones,
+  LogIn,
+  LogOut,
+  Lock,
+  Shield,
   MessageSquare,
 } from 'lucide-react';
 import {
@@ -29,13 +36,25 @@ import { KeybindingPanel } from './components/KeybindingPanel';
 import { MultiPlatformPanel } from './components/MultiPlatformPanel';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { SalonMembersPanel } from './components/SalonMembersPanel';
 import { WaveformVisualizer } from './components/WaveformVisualizer';
+import { auth, db, googleProvider, handleFirestoreError, OperationType } from './firebase';
 import { MqttWsClient } from './network/mqttWsClient';
+import {
+  createHiddenSalon,
+  ensureUserAccountAndProfile,
+  joinHiddenSalonByExactName,
+  leaveHiddenSalon,
+  updateAccountDisplayName,
+} from './services/salonService';
 import type {
+  ChannelMember,
   ChannelSummary,
+  HiddenChannelDoc,
   PeerInfo,
   PttKeybinding,
   PttTriggerMode,
+  SavedChannel,
   VoiceClipMeta,
 } from './types/ptt';
 import {
@@ -59,44 +78,15 @@ const DEFAULT_BINDING: PttKeybinding = {
   metaKey: false,
 };
 
-const DEFAULT_CHANNELS: ChannelSummary[] = [
-  {
-    id: 'echo',
-    name: 'Echo (Test Micro)',
-    frequency: 'TEST',
-    description: 'Parlez et réécoutez votre voix instantanément',
-    memberCount: 1,
-    activeSpeakerId: null,
-    activeSpeakerName: null,
-  },
-  {
-    id: 'general',
-    name: 'Canal Général',
-    frequency: '146.520',
-    description: 'Fréquence ouverte pour toute l’équipe',
-    memberCount: 0,
-    activeSpeakerId: null,
-    activeSpeakerName: null,
-  },
-  {
-    id: 'alpha',
-    name: 'Équipe Alpha',
-    frequency: '446.006',
-    description: 'Coordination terrain et interventions',
-    memberCount: 0,
-    activeSpeakerId: null,
-    activeSpeakerName: null,
-  },
-  {
-    id: 'route',
-    name: 'Route & Logistique',
-    frequency: '27.185',
-    description: 'Convoi, trajets et alertes trafic',
-    memberCount: 0,
-    activeSpeakerId: null,
-    activeSpeakerName: null,
-  },
-];
+const ECHO_CHANNEL: ChannelSummary = {
+  id: 'echo',
+  name: 'Echo (Test Micro)',
+  frequency: 'TEST',
+  description: 'Parlez et réécoutez votre voix instantanément',
+  memberCount: 1,
+  activeSpeakerId: null,
+  activeSpeakerName: null,
+};
 
 function getStoredValue<T>(key: string, fallback: T): T {
   try {
@@ -123,25 +113,15 @@ function formatTime(ts: number): string {
 }
 
 export default function App() {
-  const [userId] = useState<string>(() => {
-    const existing = getStoredValue<string>('voxlink_user_id', '');
-    if (existing) return existing;
-    const generated = `op_${Math.random().toString(36).slice(2, 9)}`;
-    localStorage.setItem('voxlink_user_id', JSON.stringify(generated));
-    return generated;
-  });
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
 
   const [displayName, setDisplayName] = useState<string>(() =>
-    getStoredValue<string>('voxlink_display_name', `Opérateur-${userId.slice(-3).toUpperCase()}`)
+    getStoredValue<string>('voxlink_display_name', 'Opérateur')
   );
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(displayName);
-
-  const [teamCode, setTeamCode] = useState<string>(() =>
-    getStoredValue<string>('voxlink_team_code', 'voxorp')
-  );
-  const [editingTeam, setEditingTeam] = useState(false);
-  const [draftTeam, setDraftTeam] = useState(teamCode);
 
   const [darkMode, setDarkMode] = useState<boolean>(() =>
     getStoredValue<boolean>('voxlink_dark', true)
@@ -150,11 +130,12 @@ export default function App() {
   const [listTab, setListTab] = useState<ListSubTab>('channels');
   const [miniMode, setMiniMode] = useState(false);
 
-  const [customChannels, setCustomChannels] = useState<ChannelSummary[]>(() =>
-    getStoredValue<ChannelSummary[]>('voxlink_custom_channels', [])
-  );
+  const [savedChannels, setSavedChannels] = useState<SavedChannel[]>([]);
+  const [channelDocsMap, setChannelDocsMap] = useState<Record<string, HiddenChannelDoc>>({});
+  const [activeMembers, setActiveMembers] = useState<ChannelMember[]>([]);
+
   const [activeTargetId, setActiveTargetId] = useState<string>(() =>
-    getStoredValue<string>('voxlink_target', 'general')
+    getStoredValue<string>('voxlink_target', 'echo')
   );
   const [peersMap, setPeersMap] = useState<Record<string, PeerInfo & { lastSeen: number }>>({});
   const [clips, setClips] = useState<VoiceClipMeta[]>([]);
@@ -194,20 +175,25 @@ export default function App() {
   );
   const [speakerMuted, setSpeakerMuted] = useState(false);
 
-  const [showCreateChannel, setShowCreateChannel] = useState(false);
+  // Salon Create / Join forms
+  const [salonPanelMode, setSalonPanelMode] = useState<'none' | 'create' | 'join'>('none');
   const [newChannelName, setNewChannelName] = useState('');
   const [newChannelFreq, setNewChannelFreq] = useState('446.094');
   const [newChannelDesc, setNewChannelDesc] = useState('');
+  const [joinExactName, setJoinExactName] = useState('');
+  const [salonActionBusy, setSalonActionBusy] = useState(false);
 
   const [playingClipId, setPlayingClipId] = useState<string | null>(null);
+
+  const userId = authUser?.uid || 'guest_local';
 
   const mqttRef = useRef<MqttWsClient | null>(null);
   const txStateRef = useRef(txState);
   txStateRef.current = txState;
   const activeTargetRef = useRef(activeTargetId);
   activeTargetRef.current = activeTargetId;
-  const teamCodeRef = useRef(teamCode);
-  teamCodeRef.current = teamCode;
+  const channelDocsRef = useRef(channelDocsMap);
+  channelDocsRef.current = channelDocsMap;
   const txStartedAtRef = useRef<number>(0);
   const seqRef = useRef(0);
   const rogerBeepRef = useRef(rogerBeep);
@@ -231,7 +217,7 @@ export default function App() {
     []
   );
 
-  // Sync dark mode
+  // Sync dark mode & local preferences
   useEffect(() => {
     const root = document.documentElement;
     if (darkMode) root.classList.add('dark');
@@ -243,14 +229,8 @@ export default function App() {
     localStorage.setItem('voxlink_display_name', JSON.stringify(displayName));
   }, [displayName]);
   useEffect(() => {
-    localStorage.setItem('voxlink_team_code', JSON.stringify(teamCode));
-  }, [teamCode]);
-  useEffect(() => {
     localStorage.setItem('voxlink_target', JSON.stringify(activeTargetId));
   }, [activeTargetId]);
-  useEffect(() => {
-    localStorage.setItem('voxlink_custom_channels', JSON.stringify(customChannels));
-  }, [customChannels]);
   useEffect(() => {
     localStorage.setItem('voxlink_ptt_binding', JSON.stringify(binding));
   }, [binding]);
@@ -275,8 +255,122 @@ export default function App() {
     setNotice(msg);
     setTimeout(() => {
       setNotice((curr) => (curr === msg ? null : curr));
-    }, 3200);
+    }, 3600);
   }, []);
+
+  // Firebase Auth listener
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      setAuthUser(user);
+      setAuthReady(true);
+      if (user) {
+        try {
+          const resolvedName = await ensureUserAccountAndProfile(user);
+          setDisplayName(resolvedName);
+        } catch (err) {
+          console.error('Profile sync error:', err);
+        }
+      } else {
+        setSavedChannels([]);
+        setChannelDocsMap({});
+        setActiveMembers([]);
+        setPeersMap({});
+        setActiveTargetId('echo');
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  // Listen to the user's manually created / manually joined hidden salons
+  useEffect(() => {
+    if (!authUser) return;
+    const path = `users/${authUser.uid}/savedChannels`;
+    const unsub = onSnapshot(
+      collection(db, 'users', authUser.uid, 'savedChannels'),
+      (snap) => {
+        const list: SavedChannel[] = [];
+        snap.forEach((docSnap) => {
+          list.push(docSnap.data() as SavedChannel);
+        });
+        setSavedChannels(list);
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.LIST, path);
+      }
+    );
+    return () => unsub();
+  }, [authUser]);
+
+  // Hydrate each saved hidden salon document individually (never calling list on /channels)
+  useEffect(() => {
+    if (!authUser || savedChannels.length === 0) {
+      setChannelDocsMap({});
+      return;
+    }
+
+    const unsubs = savedChannels.map((sc) =>
+      onSnapshot(
+        doc(db, 'channels', sc.channelId),
+        (snap) => {
+          if (snap.exists()) {
+            const data = snap.data() as HiddenChannelDoc;
+            setChannelDocsMap((prev) => ({ ...prev, [sc.channelId]: data }));
+          } else {
+            setChannelDocsMap((prev) => {
+              const next = { ...prev };
+              delete next[sc.channelId];
+              return next;
+            });
+          }
+        },
+        () => {
+          // Ignore individual channel read errors cleanly
+        }
+      )
+    );
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [authUser, savedChannels]);
+
+  // Listen to members of the currently selected hidden salon
+  const activeChannelIdForMembers =
+    !activeTargetId.startsWith('dm:') && activeTargetId !== 'echo' ? activeTargetId : null;
+
+  useEffect(() => {
+    if (!authUser || !activeChannelIdForMembers) {
+      setActiveMembers([]);
+      return;
+    }
+
+    const unsub = onSnapshot(
+      collection(db, 'channels', activeChannelIdForMembers, 'members'),
+      (snap) => {
+        const list: ChannelMember[] = [];
+        snap.forEach((d) => {
+          list.push(d.data() as ChannelMember);
+        });
+        setActiveMembers(list);
+      },
+      (err) => {
+        if (err.code === 'permission-denied') {
+          // Removed from salon by creator/admin
+          void leaveHiddenSalon(authUser.uid, activeChannelIdForMembers);
+          setActiveTargetId('echo');
+          showNotice('Vous n’avez plus accès à ce salon.');
+          return;
+        }
+        handleFirestoreError(
+          err,
+          OperationType.LIST,
+          `channels/${activeChannelIdForMembers}/members`
+        );
+      }
+    );
+
+    return () => unsub();
+  }, [activeChannelIdForMembers, authUser, showNotice]);
 
   // Sync Electron global shortcut
   useEffect(() => {
@@ -330,28 +424,33 @@ export default function App() {
     };
   }, [platform]);
 
-  const topicPrefix = useCallback(
-    (code = teamCodeRef.current) => `voxlink/v1/${code.toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'voxorp'}`,
-    []
-  );
+  const getChannelTopicBase = useCallback((channelId: string): string | null => {
+    const ch = channelDocsRef.current[channelId];
+    if (!ch?.topicKey) return null;
+    return `voxlink/v1/ch/${ch.id}/${ch.topicKey}`;
+  }, []);
 
   const publishPresence = useCallback(
     (speaking: boolean) => {
       const client = mqttRef.current;
-      if (!client) return;
-      client.publish(
-        `${topicPrefix()}/presence`,
-        JSON.stringify({
-          userId,
-          displayName,
-          channelId: activeTargetRef.current,
-          platform,
-          isSpeaking: speaking,
-          ts: Date.now(),
-        })
-      );
+      if (!client || !authUser) return;
+      for (const ch of Object.values(channelDocsRef.current)) {
+        if (!ch.topicKey) continue;
+        client.publish(
+          `voxlink/v1/ch/${ch.id}/${ch.topicKey}/presence`,
+          JSON.stringify({
+            userId,
+            displayName,
+            channelId: ch.id,
+            activeTarget: activeTargetRef.current,
+            platform,
+            isSpeaking: speaking && activeTargetRef.current === ch.id,
+            ts: Date.now(),
+          })
+        );
+      }
     },
-    [displayName, platform, topicPrefix, userId]
+    [authUser, displayName, platform, userId]
   );
 
   const addClipToHistory = useCallback((clip: VoiceClipMeta) => {
@@ -374,16 +473,21 @@ export default function App() {
         outgoingChunksRef.current.push({ base64: pcmBase64, int16, sampleRate });
 
         const target = activeTargetRef.current;
-        if (target === 'echo') return; // Echo replays locally on release
+        if (target === 'echo') return;
 
         const client = mqttRef.current;
         if (!client) return;
-        seqRef.current += 1;
-        const prefix = topicPrefix();
-        const audioTopic = target.startsWith('dm:')
-          ? `${prefix}/dm/${target.slice(3)}/audio`
-          : `${prefix}/ch/${target}/audio`;
 
+        let audioTopic: string | null = null;
+        if (target.startsWith('dm:')) {
+          audioTopic = `voxlink/v1/dm/${target.slice(3)}/audio`;
+        } else {
+          const base = getChannelTopicBase(target);
+          if (base) audioTopic = `${base}/audio`;
+        }
+        if (!audioTopic) return;
+
+        seqRef.current += 1;
         client.publish(
           audioTopic,
           JSON.stringify({
@@ -404,29 +508,36 @@ export default function App() {
       showNotice('Autorisez le microphone pour parler sur VoxLink.');
       return false;
     }
-  }, [displayName, showNotice, topicPrefix, userId]);
+  }, [displayName, getChannelTopicBase, showNotice, userId]);
 
-  // Connect universal real-time MQTT-over-WSS client
+  const channelKeysSignature = useMemo(
+    () =>
+      Object.values(channelDocsMap)
+        .map((c) => `${c.id}:${c.topicKey}`)
+        .sort()
+        .join('|'),
+    [channelDocsMap]
+  );
+
+  // Connect real-time MQTT-over-WSS client ONLY to the user's private saved salons & direct inbox
   useEffect(() => {
+    if (!authUser) {
+      setConnected(false);
+      return;
+    }
+
     const client = new MqttWsClient(`${userId}_${Math.random().toString(36).slice(2, 6)}`);
     mqttRef.current = client;
 
-    const prefix = topicPrefix(teamCode);
-    client.subscribe(`${prefix}/presence`);
-    client.subscribe(`${prefix}/channels`);
-    client.subscribe(`${prefix}/dm/${userId}/floor`);
-    client.subscribe(`${prefix}/dm/${userId}/audio`);
+    client.subscribe(`voxlink/v1/dm/${userId}/floor`);
+    client.subscribe(`voxlink/v1/dm/${userId}/audio`);
 
-    const allChans = [...DEFAULT_CHANNELS, ...customChannels];
-    for (const ch of allChans) {
-      if (ch.id !== 'echo') {
-        client.subscribe(`${prefix}/ch/${ch.id}/floor`);
-        client.subscribe(`${prefix}/ch/${ch.id}/audio`);
-      }
-    }
-    if (!activeTargetId.startsWith('dm:') && activeTargetId !== 'echo') {
-      client.subscribe(`${prefix}/ch/${activeTargetId}/floor`);
-      client.subscribe(`${prefix}/ch/${activeTargetId}/audio`);
+    for (const ch of Object.values(channelDocsRef.current)) {
+      if (!ch.topicKey) continue;
+      const base = `voxlink/v1/ch/${ch.id}/${ch.topicKey}`;
+      client.subscribe(`${base}/presence`);
+      client.subscribe(`${base}/floor`);
+      client.subscribe(`${base}/audio`);
     }
 
     client.onConnect = () => {
@@ -446,36 +557,22 @@ export default function App() {
         return;
       }
 
-      if (topic === `${prefix}/presence`) {
+      if (topic.endsWith('/presence')) {
         const peerId = String(data.userId || '');
         if (!peerId) return;
+        const chId = String(data.channelId || '');
         setPeersMap((prev) => ({
           ...prev,
           [peerId]: {
             userId: peerId,
             displayName: String(data.displayName || 'Opérateur'),
-            channelId: String(data.channelId || 'general'),
+            channelId: String(data.activeTarget || chId),
             platform: (data.platform as PeerInfo['platform']) || 'web',
             isSpeaking: Boolean(data.isSpeaking),
             joinedAt: prev[peerId]?.joinedAt || Date.now(),
             lastSeen: Date.now(),
           },
         }));
-        return;
-      }
-
-      if (topic === `${prefix}/channels`) {
-        const ch = data.channel as ChannelSummary | undefined;
-        if (ch?.id && ch.id !== 'echo') {
-          setCustomChannels((prev) => {
-            if (prev.some((c) => c.id === ch.id) || DEFAULT_CHANNELS.some((c) => c.id === ch.id)) {
-              return prev;
-            }
-            return [...prev, ch];
-          });
-          client.subscribe(`${prefix}/ch/${ch.id}/floor`);
-          client.subscribe(`${prefix}/ch/${ch.id}/audio`);
-        }
         return;
       }
 
@@ -523,10 +620,9 @@ export default function App() {
       if (topic.endsWith('/audio')) {
         const senderId = String(data.senderId || '');
         if (!senderId || senderId === userId) return;
-        const senderName = String(data.senderName || 'Opérateur');
+        const senderName = String(data.displayName || data.senderName || 'Opérateur');
         const targetId = topic.includes('/dm/') ? `dm:${senderId}` : String(data.targetId || '');
 
-        // Play audio if in same channel, OR direct message to me!
         const shouldPlay =
           topic.includes('/dm/') || activeTargetRef.current === targetId;
 
@@ -572,7 +668,7 @@ export default function App() {
       window.clearInterval(heartbeat);
       client.disconnect();
     };
-  }, [activeTargetId, addClipToHistory, customChannels, publishPresence, teamCode, topicPrefix, userId]);
+  }, [addClipToHistory, authUser, channelKeysSignature, publishPresence, userId]);
 
   const releaseWakeLock = useCallback(() => {
     if (wakeLockRef.current) {
@@ -609,7 +705,6 @@ export default function App() {
     const chunks = outgoingChunksRef.current;
     outgoingChunksRef.current = [];
 
-    // Save local recording to history
     const int16List = chunks.map((c) => c.int16);
     const wavUrl = createWavBlobUrlFromChunks(int16List, 16000);
     if (wavUrl) {
@@ -624,7 +719,6 @@ export default function App() {
       });
     }
 
-    // Echo test channel: play back user's own voice 350ms after releasing!
     if (target === 'echo') {
       if (chunks.length > 0) {
         setTimeout(() => {
@@ -644,28 +738,38 @@ export default function App() {
 
     const client = mqttRef.current;
     if (client) {
-      const prefix = topicPrefix();
-      const floorTopic = target.startsWith('dm:')
-        ? `${prefix}/dm/${target.slice(3)}/floor`
-        : `${prefix}/ch/${target}/floor`;
-      client.publish(
-        floorTopic,
-        JSON.stringify({
-          type: 'stop',
-          userId,
-          displayName,
-          targetId: target,
-          durationMs,
-        })
-      );
-      publishPresence(false);
+      let floorTopic: string | null = null;
+      if (target.startsWith('dm:')) {
+        floorTopic = `voxlink/v1/dm/${target.slice(3)}/floor`;
+      } else {
+        const base = getChannelTopicBase(target);
+        if (base) floorTopic = `${base}/floor`;
+      }
+      if (floorTopic) {
+        client.publish(
+          floorTopic,
+          JSON.stringify({
+            type: 'stop',
+            userId,
+            displayName,
+            targetId: target,
+            durationMs,
+          })
+        );
+        publishPresence(false);
+      }
     }
-  }, [addClipToHistory, displayName, publishPresence, releaseWakeLock, topicPrefix, userId]);
+  }, [addClipToHistory, displayName, getChannelTopicBase, publishPresence, releaseWakeLock, userId]);
 
   const startPtt = useCallback(async () => {
     if (txStateRef.current !== 'idle') return;
 
     const target = activeTargetRef.current;
+    if (target !== 'echo' && !authUser) {
+      showNotice('Connectez-vous pour parler dans un salon privé.');
+      return;
+    }
+
     const spk = activeSpeakerRef.current;
     if (spk && spk.id !== userId && spk.targetId === target && Date.now() - spk.ts < 12000) {
       pttAudioEngine.playTone('busy');
@@ -716,23 +820,28 @@ export default function App() {
     if (target !== 'echo') {
       const client = mqttRef.current;
       if (client) {
-        const prefix = topicPrefix();
-        const floorTopic = target.startsWith('dm:')
-          ? `${prefix}/dm/${target.slice(3)}/floor`
-          : `${prefix}/ch/${target}/floor`;
-        client.publish(
-          floorTopic,
-          JSON.stringify({
-            type: 'start',
-            userId,
-            displayName,
-            targetId: target,
-          })
-        );
-        publishPresence(true);
+        let floorTopic: string | null = null;
+        if (target.startsWith('dm:')) {
+          floorTopic = `voxlink/v1/dm/${target.slice(3)}/floor`;
+        } else {
+          const base = getChannelTopicBase(target);
+          if (base) floorTopic = `${base}/floor`;
+        }
+        if (floorTopic) {
+          client.publish(
+            floorTopic,
+            JSON.stringify({
+              type: 'start',
+              userId,
+              displayName,
+              targetId: target,
+            })
+          );
+          publishPresence(true);
+        }
       }
     }
-  }, [backgroundKeepalive, displayName, ensureMicArmed, publishPresence, showNotice, topicPrefix, userId]);
+  }, [authUser, backgroundKeepalive, displayName, ensureMicArmed, getChannelTopicBase, publishPresence, showNotice, userId]);
 
   const togglePtt = useCallback(() => {
     if (txStateRef.current === 'idle') {
@@ -818,21 +927,29 @@ export default function App() {
     });
   }, [togglePtt]);
 
-  const channels = useMemo(() => {
-    const merged = [...DEFAULT_CHANNELS, ...customChannels];
+  // Channels list = Echo + ONLY the user's manually created or manually joined hidden salons!
+  const channels = useMemo<ChannelSummary[]>(() => {
     const peers = Object.values(peersMap);
-    return merged.map((ch) => ({
-      ...ch,
-      memberCount:
-        ch.id === 'echo'
-          ? 1
-          : peers.filter((p) => p.channelId === ch.id).length,
-      activeSpeakerId:
-        activeSpeaker && activeSpeaker.targetId === ch.id ? activeSpeaker.id : null,
-      activeSpeakerName:
-        activeSpeaker && activeSpeaker.targetId === ch.id ? activeSpeaker.name : null,
-    }));
-  }, [activeSpeaker, customChannels, peersMap]);
+    const personalSalons: ChannelSummary[] = savedChannels.map((sc) => {
+      const hydrated = channelDocsMap[sc.channelId];
+      return {
+        id: sc.channelId,
+        name: hydrated?.name || sc.name,
+        frequency: hydrated?.frequency || sc.frequency,
+        description: hydrated?.description || sc.description,
+        topicKey: hydrated?.topicKey,
+        creatorId: hydrated?.creatorId,
+        creatorName: hydrated?.creatorName,
+        memberCount: peers.filter((p) => p.channelId === sc.channelId).length,
+        activeSpeakerId:
+          activeSpeaker && activeSpeaker.targetId === sc.channelId ? activeSpeaker.id : null,
+        activeSpeakerName:
+          activeSpeaker && activeSpeaker.targetId === sc.channelId ? activeSpeaker.name : null,
+      };
+    });
+
+    return [ECHO_CHANNEL, ...personalSalons];
+  }, [activeSpeaker, channelDocsMap, peersMap, savedChannels]);
 
   const onlineContacts = useMemo(
     () => Object.values(peersMap).sort((a, b) => (a.userId === userId ? -1 : b.lastSeen - a.lastSeen)),
@@ -840,8 +957,13 @@ export default function App() {
   );
 
   const activeChannel = useMemo(
-    () => channels.find((c) => c.id === activeTargetId) || null,
+    () => channels.find((c) => c.id === activeTargetId) || (activeTargetId.startsWith('dm:') ? null : ECHO_CHANNEL),
     [activeTargetId, channels]
+  );
+
+  const activeHiddenDoc = useMemo(
+    () => (!activeTargetId.startsWith('dm:') && activeTargetId !== 'echo' ? channelDocsMap[activeTargetId] || null : null),
+    [activeTargetId, channelDocsMap]
   );
 
   const activeContact = useMemo(() => {
@@ -852,7 +974,7 @@ export default function App() {
 
   const activeTitle = activeContact
     ? `Privé : ${activeContact.displayName}`
-    : activeChannel?.name || 'Canal Général';
+    : activeChannel?.name || 'Echo (Test Micro)';
 
   // MediaSession metadata for Samsung Bluetooth / lock screen
   useEffect(() => {
@@ -875,7 +997,6 @@ export default function App() {
     }
   }, [activeSpeaker, activeTitle, backgroundKeepalive, togglePtt, txState]);
 
-  // Sync Floating Picture-in-Picture window
   const updatePipContent = useCallback(() => {
     const pipWin = pipWindowRef.current;
     if (!pipWin || pipWin.closed) return;
@@ -954,6 +1075,34 @@ export default function App() {
     }
   };
 
+  const handleSignIn = async () => {
+    setAuthBusy(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+      showNotice('Compte connecté avec succès.');
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-closed-by-user') {
+        showNotice('Connexion annulée.');
+      } else if (
+        code === 'auth/operation-not-supported-in-this-environment' ||
+        code === 'auth/unauthorized-domain'
+      ) {
+        showNotice('Connexion Google disponible depuis la version web/PWA sécurisée (HTTPS).');
+      } else {
+        showNotice('Impossible de connecter le compte Google pour le moment.');
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (txStateRef.current !== 'idle') void stopPtt();
+    await signOut(auth);
+    showNotice('Déconnecté.');
+  };
+
   const handleSelectTarget = (targetId: string) => {
     if (targetId === activeTargetId) {
       setActiveTab('radio');
@@ -962,61 +1111,80 @@ export default function App() {
     if (txStateRef.current !== 'idle') void stopPtt();
     setActiveTargetId(targetId);
     setActiveTab('radio');
-    if (mqttRef.current && !targetId.startsWith('dm:') && targetId !== 'echo') {
-      mqttRef.current.subscribe(`${topicPrefix()}/ch/${targetId}/floor`);
-      mqttRef.current.subscribe(`${topicPrefix()}/ch/${targetId}/audio`);
-    }
     publishPresence(false);
   };
 
-  const handleCreateChannel = (e: React.FormEvent) => {
+  const handleCreateHiddenSalon = async (e: React.FormEvent) => {
     e.preventDefault();
-    const clean = newChannelName.trim();
-    if (!clean) return;
-    const slug = clean
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '');
-    const id = slug || `canal-${Date.now().toString(36)}`;
-    const newChan: ChannelSummary = {
-      id,
-      name: clean,
-      frequency: newChannelFreq.trim() || '446.094',
-      description: newChannelDesc.trim() || 'Canal partagé',
-      memberCount: 1,
-      activeSpeakerId: null,
-      activeSpeakerName: null,
-    };
-
-    setCustomChannels((prev) => (prev.some((c) => c.id === id) ? prev : [...prev, newChan]));
-    const prefix = topicPrefix();
-    mqttRef.current?.subscribe(`${prefix}/ch/${id}/floor`);
-    mqttRef.current?.subscribe(`${prefix}/ch/${id}/audio`);
-    mqttRef.current?.publish(`${prefix}/channels`, JSON.stringify({ channel: newChan }));
-    setNewChannelName('');
-    setNewChannelDesc('');
-    setShowCreateChannel(false);
-    handleSelectTarget(id);
+    if (!authUser) {
+      showNotice('Connectez-vous pour créer un salon privé.');
+      return;
+    }
+    setSalonActionBusy(true);
+    try {
+      const res = await createHiddenSalon({
+        user: authUser,
+        displayName,
+        name: newChannelName,
+        frequency: newChannelFreq,
+        description: newChannelDesc,
+      });
+      if (!res.ok) {
+        showNotice(res.reason);
+        return;
+      }
+      setChannelDocsMap((prev) => ({ ...prev, [res.channel.id]: res.channel }));
+      setNewChannelName('');
+      setNewChannelDesc('');
+      setSalonPanelMode('none');
+      handleSelectTarget(res.channel.id);
+      showNotice(`Salon « ${res.channel.name} » créé. Vous en êtes le créateur.`);
+    } finally {
+      setSalonActionBusy(false);
+    }
   };
 
-  const handleSaveName = (e: React.FormEvent) => {
+  const handleJoinHiddenSalon = async (e: React.FormEvent) => {
     e.preventDefault();
-    const clean = draftName.trim();
+    if (!authUser) {
+      showNotice('Connectez-vous pour ajouter un salon.');
+      return;
+    }
+    setSalonActionBusy(true);
+    try {
+      const res = await joinHiddenSalonByExactName({
+        user: authUser,
+        displayName,
+        rawName: joinExactName,
+      });
+      if (!res.ok) {
+        showNotice(res.reason);
+        return;
+      }
+      setChannelDocsMap((prev) => ({ ...prev, [res.channel.id]: res.channel }));
+      setJoinExactName('');
+      setSalonPanelMode('none');
+      handleSelectTarget(res.channel.id);
+      showNotice(`Salon « ${res.channel.name} » ajouté à votre liste.`);
+    } finally {
+      setSalonActionBusy(false);
+    }
+  };
+
+  const handleSaveName = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = draftName.trim().slice(0, 32);
     if (!clean) return;
     setDisplayName(clean);
     setEditingName(false);
+    if (authUser) {
+      await updateAccountDisplayName(
+        authUser.uid,
+        clean,
+        savedChannels.map((c) => c.channelId)
+      );
+    }
     setTimeout(() => publishPresence(false), 50);
-  };
-
-  const handleSaveTeam = (e: React.FormEvent) => {
-    e.preventDefault();
-    const clean = draftTeam.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
-    if (!clean) return;
-    setTeamCode(clean);
-    setPeersMap({});
-    setEditingTeam(false);
   };
 
   const togglePlayClip = (clip: VoiceClipMeta) => {
@@ -1048,10 +1216,18 @@ export default function App() {
 
   const navItems: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'radio', label: 'Radio', icon: Radio },
-    { id: 'channels', label: 'Canaux', icon: Users },
+    { id: 'channels', label: 'Salons', icon: Users },
     { id: 'keybind', label: 'Touche PTT', icon: Sliders },
     { id: 'platforms', label: 'Multi-OS', icon: Layers },
   ];
+
+  const mySalonRole = useMemo(() => {
+    if (!authUser || !activeHiddenDoc) return null;
+    if (activeHiddenDoc.creatorId === authUser.uid) return 'Créateur';
+    const me = activeMembers.find((m) => m.uid === authUser.uid);
+    if (me?.role === 'admin') return 'Admin';
+    return 'Membre';
+  }, [activeHiddenDoc, activeMembers, authUser]);
 
   const renderChannelsAndContacts = () => (
     <div className="space-y-4">
@@ -1065,7 +1241,7 @@ export default function App() {
               : 'text-slate-600 dark:text-slate-400'
           }`}
         >
-          Canaux ({channels.length})
+          Mes salons ({channels.length})
         </button>
         <button
           type="button"
@@ -1076,37 +1252,118 @@ export default function App() {
               : 'text-slate-600 dark:text-slate-400'
           }`}
         >
-          Contacts ({onlineContacts.length})
+          En ligne ({onlineContacts.length})
         </button>
       </div>
 
       {listTab === 'channels' ? (
         <>
-          <div className="flex items-center justify-between">
-            <h2 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-              Canaux & Test Écho
-            </h2>
-            <button
-              type="button"
-              onClick={() => setShowCreateChannel((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-white/10 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/5 min-h-[34px]"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Nouveau
-            </button>
-          </div>
+          {!authUser && authReady && (
+            <div className="rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] p-4 space-y-3">
+              <div className="flex items-start gap-2.5">
+                <Lock className="h-4 w-4 text-[#FF4D2D] shrink-0 mt-0.5" />
+                <div className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Les salons sont privés et invisibles. Connectez votre compte pour créer un salon ou ajouter un salon existant par son nom exact.
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={authBusy}
+                onClick={() => void handleSignIn()}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#FF4D2D] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#e54325] min-h-[42px]"
+              >
+                <LogIn className="h-4 w-4" />
+                <span>{authBusy ? 'Connexion…' : 'Se connecter avec Google'}</span>
+              </button>
+            </div>
+          )}
 
-          {showCreateChannel && (
+          {authUser && (
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  setSalonPanelMode((m) => (m === 'join' ? 'none' : 'join'))
+                }
+                className={`inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-semibold transition-colors min-h-[40px] ${
+                  salonPanelMode === 'join'
+                    ? 'border-[#FF4D2D] bg-[#FF4D2D]/10 text-[#FF4D2D]'
+                    : 'border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-white/5'
+                }`}
+              >
+                <Search className="h-3.5 w-3.5" />
+                <span>Ajouter par nom</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setSalonPanelMode((m) => (m === 'create' ? 'none' : 'create'))
+                }
+                className={`inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-semibold transition-colors min-h-[40px] ${
+                  salonPanelMode === 'create'
+                    ? 'border-[#FF4D2D] bg-[#FF4D2D]/10 text-[#FF4D2D]'
+                    : 'border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-white/5'
+                }`}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Créer un salon</span>
+              </button>
+            </div>
+          )}
+
+          {salonPanelMode === 'join' && authUser && (
             <form
-              onSubmit={handleCreateChannel}
+              onSubmit={(e) => void handleJoinHiddenSalon(e)}
               className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#0C0E12] p-3.5 space-y-2.5"
             >
+              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                Rejoindre un salon masqué
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Aucun annuaire public : saisissez le nom exact communiqué par son créateur.
+              </p>
+              <input
+                type="text"
+                value={joinExactName}
+                onChange={(e) => setJoinExactName(e.target.value)}
+                placeholder="Nom exact du salon"
+                maxLength={40}
+                required
+                className="w-full rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] px-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:border-[#FF4D2D]"
+              />
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSalonPanelMode('none')}
+                  className="rounded-lg px-3 py-1.5 text-xs font-medium text-slate-500"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={salonActionBusy}
+                  className="rounded-lg bg-[#FF4D2D] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#e54325]"
+                >
+                  {salonActionBusy ? 'Recherche…' : 'Ajouter'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {salonPanelMode === 'create' && authUser && (
+            <form
+              onSubmit={(e) => void handleCreateHiddenSalon(e)}
+              className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#0C0E12] p-3.5 space-y-2.5"
+            >
+              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                Nouveau salon privé
+              </div>
               <input
                 type="text"
                 value={newChannelName}
                 onChange={(e) => setNewChannelName(e.target.value)}
-                placeholder="Nom du canal (ex: Équipe B)"
-                maxLength={32}
+                placeholder="Nom exact du salon (ex: Escouade-Nord)"
+                maxLength={40}
                 required
                 className="w-full rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] px-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:border-[#FF4D2D]"
               />
@@ -1116,31 +1373,32 @@ export default function App() {
                   value={newChannelFreq}
                   onChange={(e) => setNewChannelFreq(e.target.value)}
                   placeholder="Fréquence"
-                  maxLength={12}
+                  maxLength={16}
                   className="w-full rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] px-3 py-2 font-mono text-xs text-slate-900 dark:text-white outline-none focus:border-[#FF4D2D]"
                 />
                 <input
                   type="text"
                   value={newChannelDesc}
                   onChange={(e) => setNewChannelDesc(e.target.value)}
-                  placeholder="Description"
-                  maxLength={60}
+                  placeholder="Note courte"
+                  maxLength={80}
                   className="w-full rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] px-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:border-[#FF4D2D]"
                 />
               </div>
               <div className="flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setShowCreateChannel(false)}
+                  onClick={() => setSalonPanelMode('none')}
                   className="rounded-lg px-3 py-1.5 text-xs font-medium text-slate-500"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
+                  disabled={salonActionBusy}
                   className="rounded-lg bg-[#FF4D2D] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#e54325]"
                 >
-                  Créer
+                  {salonActionBusy ? 'Création…' : 'Créer le salon'}
                 </button>
               </div>
             </form>
@@ -1163,7 +1421,11 @@ export default function App() {
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
-                      {isEcho && <Headphones className="h-3.5 w-3.5 text-[#FF4D2D] shrink-0" />}
+                      {isEcho ? (
+                        <Headphones className="h-3.5 w-3.5 text-[#FF4D2D] shrink-0" />
+                      ) : (
+                        <Lock className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                      )}
                       <span
                         className={`text-sm font-semibold truncate ${
                           selected ? 'text-[#FF4D2D]' : 'text-slate-900 dark:text-white'
@@ -1192,7 +1454,7 @@ export default function App() {
         <div className="rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] divide-y divide-slate-100 dark:divide-white/8 overflow-hidden">
           {onlineContacts.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
-              Aucun contact en ligne sur le réseau « {teamCode} ».
+              Aucun membre en ligne dans vos salons privés.
             </div>
           ) : (
             onlineContacts.map((peer) => {
@@ -1247,11 +1509,11 @@ export default function App() {
       </div>
 
       {clips.length === 0 ? (
-        <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
-          Testez votre micro sur « Echo (Test Micro) » ou parlez sur un canal pour voir l’historique ici.
+        <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+          Testez votre micro sur « Echo (Test Micro) » ou parlez dans un salon pour réécouter les messages.
         </div>
       ) : (
-        <div className="divide-y divide-slate-100 dark:divide-white/8 max-h-[420px] overflow-y-auto">
+        <div className="divide-y divide-slate-100 dark:divide-white/8 max-h-[340px] overflow-y-auto">
           {clips.map((clip) => {
             const isPlaying = playingClipId === clip.id;
             return (
@@ -1340,74 +1602,77 @@ export default function App() {
       </header>
 
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 sm:px-6 py-5 pb-24 lg:pb-8">
-        {/* Workspace Toolbar */}
+        {/* Account & Radio Toolbar */}
         <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-white/10 pb-4">
           <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-slate-400">
-            <span className={connected ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-amber-500 font-semibold'}>
-              {connected ? 'Réseau en ligne' : 'Connexion…'}
+            <span
+              className={
+                !authUser
+                  ? 'text-slate-500 dark:text-slate-400 font-medium'
+                  : connected
+                  ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                  : 'text-amber-500 font-semibold'
+              }
+            >
+              {!authUser
+                ? 'Mode local (non connecté)'
+                : connected
+                ? 'Réseau privé actif'
+                : 'Connexion réseau…'}
             </span>
             <span aria-hidden="true">·</span>
-            {editingName ? (
-              <form onSubmit={handleSaveName} className="inline-flex items-center gap-1.5">
-                <input
-                  type="text"
-                  value={draftName}
-                  onChange={(e) => setDraftName(e.target.value)}
-                  maxLength={28}
-                  autoFocus
-                  className="rounded border border-slate-300 dark:border-white/20 bg-white dark:bg-[#151820] px-2 py-1 text-xs text-slate-900 dark:text-white outline-none focus:border-[#FF4D2D]"
-                />
+            {authUser ? (
+              <>
+                {editingName ? (
+                  <form onSubmit={(e) => void handleSaveName(e)} className="inline-flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={draftName}
+                      onChange={(e) => setDraftName(e.target.value)}
+                      maxLength={32}
+                      autoFocus
+                      className="rounded border border-slate-300 dark:border-white/20 bg-white dark:bg-[#151820] px-2 py-1 text-xs text-slate-900 dark:text-white outline-none focus:border-[#FF4D2D]"
+                    />
+                    <button
+                      type="submit"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded bg-[#FF4D2D] text-white"
+                      aria-label="Enregistrer l’indicatif"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                    </button>
+                  </form>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraftName(displayName);
+                      setEditingName(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 font-medium text-slate-800 dark:text-slate-200 hover:text-[#FF4D2D] transition-colors"
+                  >
+                    <UserCheck className="h-3.5 w-3.5" />
+                    <span>{displayName}</span>
+                  </button>
+                )}
+                <span aria-hidden="true">·</span>
                 <button
-                  type="submit"
-                  className="inline-flex h-7 w-7 items-center justify-center rounded bg-[#FF4D2D] text-white"
-                  aria-label="Enregistrer l’indicatif"
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="inline-flex items-center gap-1 text-slate-500 hover:text-[#FF4D2D] transition-colors"
                 >
-                  <Check className="h-3.5 w-3.5" />
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>Déconnexion</span>
                 </button>
-              </form>
+              </>
             ) : (
               <button
                 type="button"
-                onClick={() => {
-                  setDraftName(displayName);
-                  setEditingName(true);
-                }}
-                className="inline-flex items-center gap-1.5 font-medium text-slate-800 dark:text-slate-200 hover:text-[#FF4D2D] transition-colors"
+                disabled={authBusy}
+                onClick={() => void handleSignIn()}
+                className="inline-flex items-center gap-1.5 font-semibold text-[#FF4D2D] hover:underline"
               >
-                <UserCheck className="h-3.5 w-3.5" />
-                <span>{displayName}</span>
-              </button>
-            )}
-            <span aria-hidden="true">·</span>
-            {editingTeam ? (
-              <form onSubmit={handleSaveTeam} className="inline-flex items-center gap-1.5">
-                <input
-                  type="text"
-                  value={draftTeam}
-                  onChange={(e) => setDraftTeam(e.target.value)}
-                  maxLength={24}
-                  autoFocus
-                  placeholder="Code équipe"
-                  className="rounded border border-slate-300 dark:border-white/20 bg-white dark:bg-[#151820] px-2 py-1 font-mono text-xs text-slate-900 dark:text-white outline-none focus:border-[#FF4D2D]"
-                />
-                <button
-                  type="submit"
-                  className="inline-flex h-7 w-7 items-center justify-center rounded bg-[#FF4D2D] text-white"
-                  aria-label="Valider le code réseau"
-                >
-                  <Check className="h-3.5 w-3.5" />
-                </button>
-              </form>
-            ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  setDraftTeam(teamCode);
-                  setEditingTeam(true);
-                }}
-                className="font-mono hover:text-[#FF4D2D] transition-colors"
-              >
-                Équipe : {teamCode}
+                <LogIn className="h-3.5 w-3.5" />
+                <span>{authBusy ? 'Connexion…' : 'Connexion Google'}</span>
               </button>
             )}
           </div>
@@ -1485,22 +1750,24 @@ export default function App() {
         )}
 
         {activeTab === 'radio' && (
-          <div className={`grid grid-cols-1 ${miniMode ? '' : 'lg:grid-cols-[280px_1fr_320px]'} gap-6 items-start`}>
+          <div className={`grid grid-cols-1 ${miniMode ? '' : 'lg:grid-cols-[290px_1fr_330px]'} gap-6 items-start`}>
             {!miniMode && <aside className="hidden lg:block">{renderChannelsAndContacts()}</aside>}
 
             <section className="rounded-3xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] p-6 sm:p-8 flex flex-col justify-between min-h-[460px]">
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div>
-                  <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white text-balance">
-                    {activeTitle}
-                  </h1>
+                  <div className="flex items-center gap-2">
+                    <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white text-balance">
+                      {activeTitle}
+                    </h1>
+                  </div>
                   <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                     {activeContact ? (
                       <span>Appel direct 1-à-1 · {platformLabel(activeContact.platform)}</span>
                     ) : (
                       <>
                         <span className="font-mono font-medium text-slate-700 dark:text-slate-300">
-                          {activeChannel?.frequency || '146.520'}
+                          {activeChannel?.frequency || 'TEST'}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span>
@@ -1508,6 +1775,15 @@ export default function App() {
                             ? 'Test local instantané'
                             : `${activeChannel?.memberCount || 0} en ligne`}
                         </span>
+                        {mySalonRole && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="inline-flex items-center gap-1 font-semibold text-[#FF4D2D]">
+                              <Shield className="h-3 w-3" />
+                              {mySalonRole}
+                            </span>
+                          </>
+                        )}
                       </>
                     )}
                   </div>
@@ -1608,12 +1884,40 @@ export default function App() {
               </div>
             </section>
 
-            {!miniMode && <aside className="space-y-5">{renderClipHistory()}</aside>}
+            {!miniMode && (
+              <aside className="space-y-5">
+                {activeHiddenDoc && authUser && (
+                  <SalonMembersPanel
+                    channel={activeHiddenDoc}
+                    currentUid={authUser.uid}
+                    members={activeMembers}
+                    onlinePeers={peersMap}
+                    onStartDirectCall={(uid) => handleSelectTarget(`dm:${uid}`)}
+                    onLeftOrDeleted={() => handleSelectTarget('echo')}
+                    onNotice={showNotice}
+                  />
+                )}
+                {renderClipHistory()}
+              </aside>
+            )}
           </div>
         )}
 
         {activeTab === 'channels' && (
-          <div className="mx-auto max-w-2xl">{renderChannelsAndContacts()}</div>
+          <div className="mx-auto max-w-2xl space-y-6">
+            {renderChannelsAndContacts()}
+            {activeHiddenDoc && authUser && (
+              <SalonMembersPanel
+                channel={activeHiddenDoc}
+                currentUid={authUser.uid}
+                members={activeMembers}
+                onlinePeers={peersMap}
+                onStartDirectCall={(uid) => handleSelectTarget(`dm:${uid}`)}
+                onLeftOrDeleted={() => handleSelectTarget('echo')}
+                onNotice={showNotice}
+              />
+            )}
+          </div>
         )}
 
         {activeTab === 'keybind' && (

@@ -1,0 +1,253 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified()
+        && request.auth.token.email == 'chichivvvv@outlook.fr';
+    }
+
+    function isGlobalAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerified()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
+      );
+    }
+
+    function isValidChannelId(channelId) {
+      return channelId is string
+        && channelId.matches('^[a-z0-9][a-z0-9_-]{1,62}$');
+    }
+
+    function isValidUserId(userId) {
+      return userId is string
+        && userId.size() >= 1
+        && userId.size() <= 128
+        && !userId.matches('.*[/\\\\].*');
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function channelDoc(channelId) {
+      return get(/databases/$(database)/documents/channels/$(channelId)).data;
+    }
+
+    function channelExists(channelId) {
+      return exists(/databases/$(database)/documents/channels/$(channelId));
+    }
+
+    function isChannelCreator(channelId) {
+      return isVerified()
+        && channelExists(channelId)
+        && channelDoc(channelId).creatorId == request.auth.uid;
+    }
+
+    function isChannelMember(channelId) {
+      return isVerified()
+        && exists(/databases/$(database)/documents/channels/$(channelId)/members/$(request.auth.uid));
+    }
+
+    function isChannelAdmin(channelId) {
+      return isVerified()
+        && exists(/databases/$(database)/documents/channels/$(channelId)/members/$(request.auth.uid))
+        && get(/databases/$(database)/documents/channels/$(channelId)/members/$(request.auth.uid)).data.role in ['creator', 'admin'];
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidProfileCreate(userId, data) {
+      return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && isValidString(data.displayName, 1, 32)
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function isValidUserAccountCreate(userId, data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && isValidString(data.email, 3, 160)
+        && isValidString(data.displayName, 1, 32)
+        && (data.role == 'user' || (data.role == 'admin' && isBootstrappedAdmin()))
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function isValidSavedChannelCreate(channelId, data) {
+      return data.keys().hasAll(['channelId', 'name', 'frequency', 'description', 'addedAt'])
+        && data.keys().hasOnly(['channelId', 'name', 'frequency', 'description', 'addedAt'])
+        && data.channelId == channelId
+        && isValidChannelId(channelId)
+        && isValidString(data.name, 2, 40)
+        && isValidString(data.frequency, 1, 16)
+        && data.description is string && data.description.size() <= 80
+        && data.addedAt == request.time;
+    }
+
+    function isValidChannelCreate(channelId, data) {
+      return data.keys().hasAll([
+          'id', 'name', 'frequency', 'description',
+          'creatorId', 'creatorName', 'topicKey', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'frequency', 'description',
+          'creatorId', 'creatorName', 'topicKey', 'createdAt', 'updatedAt'
+        ])
+        && data.id == channelId
+        && isValidChannelId(channelId)
+        && isValidString(data.name, 2, 40)
+        && isValidString(data.frequency, 1, 16)
+        && data.description is string && data.description.size() <= 80
+        && data.creatorId == request.auth.uid
+        && isValidString(data.creatorName, 1, 32)
+        && data.topicKey is string
+        && data.topicKey.matches('^[a-zA-Z0-9_-]{16,64}$')
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function isValidMemberCreate(channelId, memberId, data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'joinedAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'role', 'joinedAt', 'updatedAt'])
+        && data.uid == memberId
+        && isValidString(data.displayName, 1, 32)
+        && (
+          (isChannelCreator(channelId) && data.role == 'creator') ||
+          (!isChannelCreator(channelId) && data.role == 'member')
+        )
+        && data.joinedAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    // ===============================================================
+    // Collections
+    // ===============================================================
+
+    // Public non-PII profiles so salon creators/members see operator display names
+    match /profiles/{userId} {
+      allow get: if isVerified() && isValidUserId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidUserId(userId)
+        && isValidProfileCreate(userId, request.resource.data);
+      allow update: if isOwner(userId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+        && isValidString(request.resource.data.displayName, 1, 32)
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Private user account + private savedChannels list
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isGlobalAdmin();
+      allow list: if isGlobalAdmin();
+      allow create: if isOwner(userId)
+        && isValidUserId(userId)
+        && isValidUserAccountCreate(userId, request.resource.data);
+      allow update: if (
+        isOwner(userId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+        && isValidString(request.resource.data.displayName, 1, 32)
+        && request.resource.data.updatedAt == request.time
+      ) || (
+        isGlobalAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'updatedAt'])
+        && request.resource.data.role in ['user', 'admin']
+        && request.resource.data.updatedAt == request.time
+      );
+      allow delete: if isGlobalAdmin();
+
+      match /savedChannels/{channelId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isOwner(userId)
+          && isValidSavedChannelCreate(channelId, request.resource.data);
+        allow update: if isOwner(userId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'frequency', 'description'])
+          && isValidString(request.resource.data.name, 2, 40)
+          && isValidString(request.resource.data.frequency, 1, 16)
+          && request.resource.data.description is string
+          && request.resource.data.description.size() <= 80;
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // Hidden salons: list is strictly DENIED so nobody can discover salons without exact name
+    match /channels/{channelId} {
+      allow get: if isVerified() && isValidChannelId(channelId);
+      allow list: if false;
+      allow create: if isVerified()
+        && isValidChannelCreate(channelId, request.resource.data);
+      allow update: if isVerified()
+        && (isChannelCreator(channelId) || isChannelAdmin(channelId))
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['frequency', 'description', 'updatedAt'])
+        && isValidString(request.resource.data.frequency, 1, 16)
+        && request.resource.data.description is string
+        && request.resource.data.description.size() <= 80
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if isVerified()
+        && (resource.data.creatorId == request.auth.uid || isGlobalAdmin());
+
+      match /members/{memberId} {
+        allow get: if isVerified()
+          && (isOwner(memberId) || isChannelCreator(channelId) || isChannelMember(channelId));
+        allow list: if isVerified()
+          && (isChannelCreator(channelId) || isChannelMember(channelId));
+        allow create: if isOwner(memberId)
+          && isValidUserId(memberId)
+          && channelExists(channelId)
+          && isValidMemberCreate(channelId, memberId, request.resource.data);
+        allow update: if isVerified() && (
+          // Creator promotes or demotes member <-> admin
+          (
+            isChannelCreator(channelId)
+            && memberId != request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'updatedAt'])
+            && request.resource.data.role in ['admin', 'member']
+            && request.resource.data.updatedAt == request.time
+          ) ||
+          // Member updates only their own displayName
+          (
+            isOwner(memberId)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+            && isValidString(request.resource.data.displayName, 1, 32)
+            && request.resource.data.updatedAt == request.time
+          )
+        );
+        allow delete: if isVerified() && (
+          isOwner(memberId) ||
+          (isChannelCreator(channelId) && memberId != request.auth.uid) ||
+          (isChannelAdmin(channelId) && resource.data.role == 'member')
+        );
+      }
+    }
+
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
