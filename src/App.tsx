@@ -16,6 +16,7 @@ import {
   Moon,
   Check,
   UserCheck,
+  RefreshCw,
 } from 'lucide-react';
 import { pttAudioEngine } from './audio/pttAudioEngine';
 import { KeybindingPanel } from './components/KeybindingPanel';
@@ -35,6 +36,7 @@ import type {
 import {
   detectPlatform,
   formatKeybinding,
+  isNewerSemver,
   matchesKeybinding,
   platformLabel,
   resolveServerOrigin,
@@ -110,6 +112,11 @@ export default function App() {
   const [activeSpeaker, setActiveSpeaker] = useState<{ id: string; name: string } | null>(null);
   const [audioLevel, setAudioLevel] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
+  const [updateBanner, setUpdateBanner] = useState<{
+    version: string;
+    state: 'downloading' | 'ready' | 'apk';
+    downloadUrl?: string;
+  } | null>(null);
 
   const [binding, setBinding] = useState<PttKeybinding>(() =>
     getStoredValue<PttKeybinding>('voxlink_ptt_binding', DEFAULT_BINDING)
@@ -220,6 +227,49 @@ export default function App() {
       void window.voxlinkDesktop.registerGlobalPtt(accel);
     }
   }, [binding]);
+
+  // Automatic update listener (Electron silent updater + GitHub Releases check for Android APK)
+  useEffect(() => {
+    if (window.voxlinkDesktop?.onUpdateStatus) {
+      return window.voxlinkDesktop.onUpdateStatus((status) => {
+        setUpdateBanner({ version: status.version, state: status.state });
+      });
+    }
+
+    if (platform !== 'android') return;
+    const currentVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.0';
+    let cancelled = false;
+
+    const checkLatestRelease = async () => {
+      try {
+        const res = await fetch('https://api.github.com/repos/Chichivvvv1/VoxORP/releases/latest');
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          tag_name?: string;
+          assets?: Array<{ name?: string; browser_download_url?: string }>;
+        };
+        const tag = data.tag_name || '';
+        if (!tag || !isNewerSemver(tag, currentVersion)) return;
+        const apk = data.assets?.find((a) => a.name?.endsWith('.apk'));
+        if (!cancelled && apk?.browser_download_url) {
+          setUpdateBanner({
+            version: tag.replace(/^v/i, ''),
+            state: 'apk',
+            downloadUrl: apk.browser_download_url,
+          });
+        }
+      } catch {
+        // ignore offline check failure
+      }
+    };
+
+    void checkLatestRelease();
+    const timer = window.setInterval(checkLatestRelease, 5 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [platform]);
 
   const releaseWakeLock = useCallback(() => {
     if (wakeLockRef.current) {
@@ -1018,6 +1068,38 @@ export default function App() {
             </button>
           </div>
         </div>
+
+        {updateBanner && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#FF4D2D]/30 bg-[#FF4D2D]/10 px-4 py-2.5 text-xs">
+            <div className="flex items-center gap-2 font-medium text-slate-900 dark:text-white">
+              <RefreshCw className={`h-3.5 w-3.5 text-[#FF4D2D] ${updateBanner.state === 'downloading' ? 'animate-spin' : ''}`} />
+              <span>
+                {updateBanner.state === 'downloading'
+                  ? `Téléchargement automatique de la version ${updateBanner.version}…`
+                  : updateBanner.state === 'ready'
+                  ? `Mise à jour ${updateBanner.version} téléchargée et prête.`
+                  : `Nouvelle version ${updateBanner.version} disponible pour Android.`}
+              </span>
+            </div>
+            {updateBanner.state === 'ready' && (
+              <button
+                type="button"
+                onClick={() => void window.voxlinkDesktop?.installUpdate?.()}
+                className="rounded-lg bg-[#FF4D2D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#e54325]"
+              >
+                Redémarrer et appliquer
+              </button>
+            )}
+            {updateBanner.state === 'apk' && updateBanner.downloadUrl && (
+              <a
+                href={updateBanner.downloadUrl}
+                className="rounded-lg bg-[#FF4D2D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#e54325]"
+              >
+                Installer la mise à jour
+              </a>
+            )}
+          </div>
+        )}
 
         {notice && (
           <div

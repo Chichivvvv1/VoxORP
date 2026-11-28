@@ -1,20 +1,45 @@
 import type { PlatformKind, PttKeybinding } from '../types/ptt';
 
+export interface DesktopUpdateStatus {
+  state: 'downloading' | 'ready';
+  version: string;
+}
+
 export interface DesktopBridge {
   isElectron: boolean;
   platform: PlatformKind;
   registerGlobalPtt: (accelerator: string) => Promise<boolean>;
   onGlobalPttPressed: (cb: () => void) => () => void;
   setAlwaysOnTop: (enabled: boolean) => Promise<void>;
+  installUpdate?: () => Promise<void>;
+  onUpdateStatus?: (cb: (status: DesktopUpdateStatus) => void) => () => void;
 }
 
 declare global {
+  const __APP_VERSION__: string;
   interface Window {
     voxlinkDesktop?: DesktopBridge;
     documentPictureInPicture?: {
       requestWindow: (options?: { width?: number; height?: number }) => Promise<Window>;
     };
   }
+}
+
+export function isNewerSemver(candidate: string, current: string): boolean {
+  const parse = (v: string) =>
+    v
+      .replace(/^v/i, '')
+      .split('.')
+      .map((n) => parseInt(n, 10) || 0);
+  const a = parse(candidate);
+  const b = parse(current);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] || 0;
+    const y = b[i] || 0;
+    if (x > y) return true;
+    if (x < y) return false;
+  }
+  return false;
 }
 
 export function detectPlatform(): PlatformKind {

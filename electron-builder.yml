@@ -1,5 +1,5 @@
 appId: com.voxlink.ptt
-appName: VoxLink PTT
+productName: VoxLink PTT
 copyright: Copyright © 2026 VoxLink
 directories:
   output: release
@@ -11,10 +11,17 @@ files:
   - public/icon.svg
 extraMetadata:
   main: electron/main.cjs
+publish:
+  - provider: github
+    owner: Chichivvvv1
+    repo: VoxORP
 mac:
   category: public.app-category.social-networking
   target:
     - target: dmg
+      arch:
+        - universal
+    - target: zip
       arch:
         - universal
   extendInfo:

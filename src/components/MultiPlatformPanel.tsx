@@ -145,10 +145,10 @@ git tag v1.0.0 && git push origin v1.0.0`;
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-              Publication GitHub Releases (Windows, Linux, macOS, Android)
+              Mises à jour automatiques à chaque push GitHub
             </h3>
             <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-              Le workflow <code className="font-mono text-xs">.github/workflows/release.yml</code> ainsi que les configs Electron et Capacitor sont déjà inclus dans le projet. Dès que vous créez votre dépôt public GitHub et poussez un tag <code className="font-mono text-xs">v1.0.0</code>, chaque exécutable est compilé et publié automatiquement dans Releases.
+              À chaque push sur <code className="font-mono text-xs">main</code>, GitHub Actions compile automatiquement les builds Windows, macOS, Linux et Android APK et publie une nouvelle Release. Les apps installées téléchargent et appliquent la mise à jour automatiquement sans réinstallation manuelle.
             </p>
           </div>
           <button

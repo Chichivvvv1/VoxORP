@@ -2,6 +2,8 @@ name: VoxLink Multi-Platform Releases
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
@@ -10,8 +12,30 @@ permissions:
   contents: write
 
 jobs:
+  prepare:
+    name: Compute Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - name: Determine semantic version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_TAG="${GITHUB_REF#refs/tags/}"
+            VER="${RAW_TAG#v}"
+          else
+            VER="1.0.${GITHUB_RUN_NUMBER}"
+            RAW_TAG="v${VER}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
+
   build-desktop:
     name: Desktop (${{ matrix.os }})
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -25,8 +49,11 @@ jobs:
 
       - name: Install dependencies
         run: |
-          npm install
-          npm install --no-save electron electron-builder
+          npm install --legacy-peer-deps
+          npm install --no-save --legacy-peer-deps electron electron-builder electron-updater
+
+      - name: Set build version (${{ needs.prepare.outputs.version }})
+        run: npm version "${{ needs.prepare.outputs.version }}" --no-git-tag-version --allow-same-version
 
       - name: Build web bundle
         run: npm run build
@@ -41,13 +68,16 @@ jobs:
           path: |
             release/*.exe
             release/*.dmg
+            release/*.zip
             release/*.AppImage
             release/*.deb
-            release/*.zip
+            release/*.yml
+            release/*.blockmap
           if-no-files-found: ignore
 
   build-android:
     name: Samsung / Android APK
+    needs: prepare
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -61,12 +91,13 @@ jobs:
 
       - name: Install dependencies and build web bundle
         run: |
-          npm install
+          npm install --legacy-peer-deps
+          npm version "${{ needs.prepare.outputs.version }}" --no-git-tag-version --allow-same-version
           npm run build
 
       - name: Initialize Capacitor Android project
         run: |
-          npm install --no-save @capacitor/core@^6.0.0 @capacitor/cli@^6.0.0 @capacitor/android@^6.0.0
+          npm install --no-save --legacy-peer-deps @capacitor/core@^6.0.0 @capacitor/cli@^6.0.0 @capacitor/android@^6.0.0
           npx cap add android
           node scripts/patch-android-manifest.mjs
           npx cap sync android
@@ -87,18 +118,20 @@ jobs:
           path: release/VoxLink-PTT-Android-Samsung.apk
 
   publish-release:
-    name: Publish GitHub Release
-    needs: [build-desktop, build-android]
+    name: Publish GitHub Release (${{ needs.prepare.outputs.tag }})
+    needs: [prepare, build-desktop, build-android]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
 
-      - name: Create GitHub Release
+      - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: VoxLink PTT ${{ needs.prepare.outputs.tag }}
           files: artifacts/*
+          make_latest: true
           generate_release_notes: true

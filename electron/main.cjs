@@ -1,11 +1,50 @@
 const { app, BrowserWindow, globalShortcut, ipcMain, Tray, Menu, nativeImage, session } = require('electron');
 const path = require('path');
 
+let autoUpdater = null;
+try {
+  ({ autoUpdater } = require('electron-updater'));
+} catch {
+  autoUpdater = null;
+}
+
 let mainWindow = null;
 let tray = null;
 let currentShortcut = 'F9';
 
 const SERVER_URL = process.env.VOXLINK_SERVER_URL || 'http://localhost:3000';
+
+function sendUpdateStatus(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('voxlink:update-status', payload);
+  }
+}
+
+function setupAutoUpdater() {
+  if (!autoUpdater || !app.isPackaged) return;
+
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+
+  autoUpdater.on('update-available', (info) => {
+    sendUpdateStatus({ state: 'downloading', version: info.version });
+  });
+
+  autoUpdater.on('update-downloaded', (info) => {
+    sendUpdateStatus({ state: 'ready', version: info.version });
+  });
+
+  autoUpdater.on('error', () => {
+    // Silent fallback when offline or rate-limited
+  });
+
+  const check = () => {
+    autoUpdater.checkForUpdates().catch(() => {});
+  };
+
+  setTimeout(check, 3000);
+  setInterval(check, 5 * 60 * 1000);
+}
 
 function registerPttShortcut(accelerator) {
   globalShortcut.unregisterAll();
@@ -40,7 +79,6 @@ function createWindow() {
     },
   });
 
-  // Grant microphone permission automatically for PTT audio capture
   session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
     if (permission === 'media' || permission === 'audioCapture') {
       callback(true);
@@ -107,6 +145,7 @@ app.whenReady().then(() => {
   createWindow();
   createTray();
   registerPttShortcut(currentShortcut);
+  setupAutoUpdater();
 
   ipcMain.handle('voxlink:register-ptt', (_event, accelerator) => {
     return registerPttShortcut(accelerator);
@@ -115,6 +154,13 @@ app.whenReady().then(() => {
   ipcMain.handle('voxlink:always-on-top', (_event, enabled) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.setAlwaysOnTop(Boolean(enabled), 'floating');
+    }
+  });
+
+  ipcMain.handle('voxlink:install-update', () => {
+    if (autoUpdater) {
+      app.isQuitting = true;
+      autoUpdater.quitAndInstall(false, true);
     }
   });
 });
