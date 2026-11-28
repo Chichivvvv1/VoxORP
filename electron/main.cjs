@@ -157,6 +157,17 @@ app.whenReady().then(() => {
     }
   });
 
+  ipcMain.handle('voxlink:mini-mode', (_event, enabled) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (enabled) {
+      mainWindow.setSize(360, 480, true);
+      mainWindow.setAlwaysOnTop(true, 'floating');
+    } else {
+      mainWindow.setAlwaysOnTop(false);
+      mainWindow.setSize(1180, 780, true);
+    }
+  });
+
   ipcMain.handle('voxlink:install-update', () => {
     if (autoUpdater) {
       app.isQuitting = true;

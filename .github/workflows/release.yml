@@ -58,6 +58,12 @@ jobs:
       - name: Build web bundle
         run: npm run build
 
+      - name: Clean build-only native binaries before Electron packaging
+        shell: bash
+        run: |
+          rm -rf node_modules/@rollup node_modules/@rolldown node_modules/@tailwindcss node_modules/lightningcss node_modules/esbuild node_modules/@esbuild
+          find node_modules -name "*.node" -delete || true
+
       - name: Package Electron (${{ matrix.os }})
         run: npx electron-builder --publish never --config electron-builder.yml
 

@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('voxlinkDesktop', {
   platform: platformMap[process.platform] || 'web',
   registerGlobalPtt: (accelerator) => ipcRenderer.invoke('voxlink:register-ptt', accelerator),
   setAlwaysOnTop: (enabled) => ipcRenderer.invoke('voxlink:always-on-top', enabled),
+  setMiniMode: (enabled) => ipcRenderer.invoke('voxlink:mini-mode', enabled),
   installUpdate: () => ipcRenderer.invoke('voxlink:install-update'),
   onGlobalPttPressed: (callback) => {
     const handler = () => callback();

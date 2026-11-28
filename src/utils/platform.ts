@@ -11,6 +11,7 @@ export interface DesktopBridge {
   registerGlobalPtt: (accelerator: string) => Promise<boolean>;
   onGlobalPttPressed: (cb: () => void) => () => void;
   setAlwaysOnTop: (enabled: boolean) => Promise<void>;
+  setMiniMode?: (enabled: boolean) => Promise<void>;
   installUpdate?: () => Promise<void>;
   onUpdateStatus?: (cb: (status: DesktopUpdateStatus) => void) => () => void;
 }

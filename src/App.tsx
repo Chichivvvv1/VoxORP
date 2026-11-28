@@ -17,20 +17,25 @@ import {
   Check,
   UserCheck,
   RefreshCw,
+  Headphones,
+  MessageSquare,
 } from 'lucide-react';
-import { pttAudioEngine } from './audio/pttAudioEngine';
+import {
+  base64ToInt16,
+  createWavBlobUrlFromChunks,
+  pttAudioEngine,
+} from './audio/pttAudioEngine';
 import { KeybindingPanel } from './components/KeybindingPanel';
 import { MultiPlatformPanel } from './components/MultiPlatformPanel';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { WaveformVisualizer } from './components/WaveformVisualizer';
+import { MqttWsClient } from './network/mqttWsClient';
 import type {
   ChannelSummary,
-  ClientToServerMessage,
   PeerInfo,
   PttKeybinding,
   PttTriggerMode,
-  ServerToClientMessage,
   VoiceClipMeta,
 } from './types/ptt';
 import {
@@ -39,12 +44,11 @@ import {
   isNewerSemver,
   matchesKeybinding,
   platformLabel,
-  resolveServerOrigin,
-  resolveWsUrl,
   toElectronAccelerator,
 } from './utils/platform';
 
 type NavTab = 'radio' | 'channels' | 'keybind' | 'platforms';
+type ListSubTab = 'channels' | 'contacts';
 
 const DEFAULT_BINDING: PttKeybinding = {
   code: 'Space',
@@ -54,6 +58,45 @@ const DEFAULT_BINDING: PttKeybinding = {
   shiftKey: false,
   metaKey: false,
 };
+
+const DEFAULT_CHANNELS: ChannelSummary[] = [
+  {
+    id: 'echo',
+    name: 'Echo (Test Micro)',
+    frequency: 'TEST',
+    description: 'Parlez et réécoutez votre voix instantanément',
+    memberCount: 1,
+    activeSpeakerId: null,
+    activeSpeakerName: null,
+  },
+  {
+    id: 'general',
+    name: 'Canal Général',
+    frequency: '146.520',
+    description: 'Fréquence ouverte pour toute l’équipe',
+    memberCount: 0,
+    activeSpeakerId: null,
+    activeSpeakerName: null,
+  },
+  {
+    id: 'alpha',
+    name: 'Équipe Alpha',
+    frequency: '446.006',
+    description: 'Coordination terrain et interventions',
+    memberCount: 0,
+    activeSpeakerId: null,
+    activeSpeakerName: null,
+  },
+  {
+    id: 'route',
+    name: 'Route & Logistique',
+    frequency: '27.185',
+    description: 'Convoi, trajets et alertes trafic',
+    memberCount: 0,
+    activeSpeakerId: null,
+    activeSpeakerName: null,
+  },
+];
 
 function getStoredValue<T>(key: string, fallback: T): T {
   try {
@@ -94,22 +137,38 @@ export default function App() {
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(displayName);
 
+  const [teamCode, setTeamCode] = useState<string>(() =>
+    getStoredValue<string>('voxlink_team_code', 'voxorp')
+  );
+  const [editingTeam, setEditingTeam] = useState(false);
+  const [draftTeam, setDraftTeam] = useState(teamCode);
+
   const [darkMode, setDarkMode] = useState<boolean>(() =>
     getStoredValue<boolean>('voxlink_dark', true)
   );
   const [activeTab, setActiveTab] = useState<NavTab>('radio');
+  const [listTab, setListTab] = useState<ListSubTab>('channels');
+  const [miniMode, setMiniMode] = useState(false);
 
-  const [channels, setChannels] = useState<ChannelSummary[]>([]);
-  const [activeChannelId, setActiveChannelId] = useState<string>(() =>
-    getStoredValue<string>('voxlink_channel', 'general')
+  const [customChannels, setCustomChannels] = useState<ChannelSummary[]>(() =>
+    getStoredValue<ChannelSummary[]>('voxlink_custom_channels', [])
   );
-  const [peers, setPeers] = useState<PeerInfo[]>([]);
+  const [activeTargetId, setActiveTargetId] = useState<string>(() =>
+    getStoredValue<string>('voxlink_target', 'general')
+  );
+  const [peersMap, setPeersMap] = useState<Record<string, PeerInfo & { lastSeen: number }>>({});
   const [clips, setClips] = useState<VoiceClipMeta[]>([]);
 
-  const [wsConnected, setWsConnected] = useState(false);
-  const [txState, setTxState] = useState<'idle' | 'requesting' | 'transmitting'>('idle');
+  const [connected, setConnected] = useState(false);
+  const [micArmed, setMicArmed] = useState(false);
+  const [txState, setTxState] = useState<'idle' | 'transmitting'>('idle');
   const [txElapsedMs, setTxElapsedMs] = useState(0);
-  const [activeSpeaker, setActiveSpeaker] = useState<{ id: string; name: string } | null>(null);
+  const [activeSpeaker, setActiveSpeaker] = useState<{
+    id: string;
+    name: string;
+    targetId: string;
+    ts: number;
+  } | null>(null);
   const [audioLevel, setAudioLevel] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [updateBanner, setUpdateBanner] = useState<{
@@ -131,7 +190,7 @@ export default function App() {
     getStoredValue<boolean>('voxlink_bg_keepalive', true)
   );
   const [volume, setVolume] = useState<number>(() =>
-    getStoredValue<number>('voxlink_volume', 0.9)
+    getStoredValue<number>('voxlink_volume', 0.95)
   );
   const [speakerMuted, setSpeakerMuted] = useState(false);
 
@@ -142,19 +201,25 @@ export default function App() {
 
   const [playingClipId, setPlayingClipId] = useState<string | null>(null);
 
-  const wsRef = useRef<WebSocket | null>(null);
+  const mqttRef = useRef<MqttWsClient | null>(null);
   const txStateRef = useRef(txState);
   txStateRef.current = txState;
-  const activeChannelRef = useRef(activeChannelId);
-  activeChannelRef.current = activeChannelId;
+  const activeTargetRef = useRef(activeTargetId);
+  activeTargetRef.current = activeTargetId;
+  const teamCodeRef = useRef(teamCode);
+  teamCodeRef.current = teamCode;
   const txStartedAtRef = useRef<number>(0);
   const seqRef = useRef(0);
   const rogerBeepRef = useRef(rogerBeep);
   rogerBeepRef.current = rogerBeep;
+  const activeSpeakerRef = useRef(activeSpeaker);
+  activeSpeakerRef.current = activeSpeaker;
+
+  const outgoingChunksRef = useRef<Array<{ base64: string; int16: Int16Array; sampleRate: number }>>([]);
+  const incomingBuffersRef = useRef<Record<string, { senderName: string; chunks: Int16Array[]; sampleRate: number }>>({});
   const clipAudioRef = useRef<HTMLAudioElement | null>(null);
   const pipWindowRef = useRef<Window | null>(null);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
-  const lastRxSpeakerRef = useRef<string | null>(null);
 
   const platform = useMemo(() => detectPlatform(), []);
   const isDesktopApp = Boolean(window.voxlinkDesktop?.isElectron);
@@ -166,24 +231,26 @@ export default function App() {
     []
   );
 
-  // Sync dark mode class on <html>
+  // Sync dark mode
   useEffect(() => {
     const root = document.documentElement;
-    if (darkMode) {
-      root.classList.add('dark');
-    } else {
-      root.classList.remove('dark');
-    }
+    if (darkMode) root.classList.add('dark');
+    else root.classList.remove('dark');
     localStorage.setItem('voxlink_dark', JSON.stringify(darkMode));
   }, [darkMode]);
 
-  // Persist user settings
   useEffect(() => {
     localStorage.setItem('voxlink_display_name', JSON.stringify(displayName));
   }, [displayName]);
   useEffect(() => {
-    localStorage.setItem('voxlink_channel', JSON.stringify(activeChannelId));
-  }, [activeChannelId]);
+    localStorage.setItem('voxlink_team_code', JSON.stringify(teamCode));
+  }, [teamCode]);
+  useEffect(() => {
+    localStorage.setItem('voxlink_target', JSON.stringify(activeTargetId));
+  }, [activeTargetId]);
+  useEffect(() => {
+    localStorage.setItem('voxlink_custom_channels', JSON.stringify(customChannels));
+  }, [customChannels]);
   useEffect(() => {
     localStorage.setItem('voxlink_ptt_binding', JSON.stringify(binding));
   }, [binding]);
@@ -200,7 +267,6 @@ export default function App() {
     localStorage.setItem('voxlink_volume', JSON.stringify(volume));
     pttAudioEngine.setVolume(volume);
   }, [volume]);
-
   useEffect(() => {
     pttAudioEngine.setSpeakerMuted(speakerMuted);
   }, [speakerMuted]);
@@ -212,14 +278,7 @@ export default function App() {
     }, 3200);
   }, []);
 
-  const sendWs = useCallback((msg: ClientToServerMessage) => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(msg));
-    }
-  }, []);
-
-  // Sync Electron OS-level global shortcut whenever binding changes
+  // Sync Electron global shortcut
   useEffect(() => {
     if (!window.voxlinkDesktop?.isElectron) return;
     const accel = toElectronAccelerator(binding);
@@ -228,7 +287,7 @@ export default function App() {
     }
   }, [binding]);
 
-  // Automatic update listener (Electron silent updater + GitHub Releases check for Android APK)
+  // Automatic update checks
   useEffect(() => {
     if (window.voxlinkDesktop?.onUpdateStatus) {
       return window.voxlinkDesktop.onUpdateStatus((status) => {
@@ -259,7 +318,7 @@ export default function App() {
           });
         }
       } catch {
-        // ignore offline check failure
+        // ignore offline
       }
     };
 
@@ -271,6 +330,250 @@ export default function App() {
     };
   }, [platform]);
 
+  const topicPrefix = useCallback(
+    (code = teamCodeRef.current) => `voxlink/v1/${code.toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'voxorp'}`,
+    []
+  );
+
+  const publishPresence = useCallback(
+    (speaking: boolean) => {
+      const client = mqttRef.current;
+      if (!client) return;
+      client.publish(
+        `${topicPrefix()}/presence`,
+        JSON.stringify({
+          userId,
+          displayName,
+          channelId: activeTargetRef.current,
+          platform,
+          isSpeaking: speaking,
+          ts: Date.now(),
+        })
+      );
+    },
+    [displayName, platform, topicPrefix, userId]
+  );
+
+  const addClipToHistory = useCallback((clip: VoiceClipMeta) => {
+    setClips((prev) => {
+      if (prev.some((c) => c.id === clip.id)) return prev;
+      return [clip, ...prev].slice(0, 30);
+    });
+  }, []);
+
+  // Arm mic once for zero-latency Zello PTT
+  const ensureMicArmed = useCallback(async () => {
+    if (pttAudioEngine.isMicReady()) {
+      setMicArmed(true);
+      return true;
+    }
+    try {
+      await pttAudioEngine.armMicrophone((pcmBase64, int16, sampleRate, rms) => {
+        if (txStateRef.current !== 'transmitting') return;
+        setAudioLevel(rms);
+        outgoingChunksRef.current.push({ base64: pcmBase64, int16, sampleRate });
+
+        const target = activeTargetRef.current;
+        if (target === 'echo') return; // Echo replays locally on release
+
+        const client = mqttRef.current;
+        if (!client) return;
+        seqRef.current += 1;
+        const prefix = topicPrefix();
+        const audioTopic = target.startsWith('dm:')
+          ? `${prefix}/dm/${target.slice(3)}/audio`
+          : `${prefix}/ch/${target}/audio`;
+
+        client.publish(
+          audioTopic,
+          JSON.stringify({
+            senderId: userId,
+            senderName: displayName,
+            targetId: target,
+            seq: seqRef.current,
+            sampleRate,
+            pcmBase64,
+            rms,
+          })
+        );
+      });
+      setMicArmed(true);
+      return true;
+    } catch {
+      setMicArmed(false);
+      showNotice('Autorisez le microphone pour parler sur VoxLink.');
+      return false;
+    }
+  }, [displayName, showNotice, topicPrefix, userId]);
+
+  // Connect universal real-time MQTT-over-WSS client
+  useEffect(() => {
+    const client = new MqttWsClient(`${userId}_${Math.random().toString(36).slice(2, 6)}`);
+    mqttRef.current = client;
+
+    const prefix = topicPrefix(teamCode);
+    client.subscribe(`${prefix}/presence`);
+    client.subscribe(`${prefix}/channels`);
+    client.subscribe(`${prefix}/dm/${userId}/floor`);
+    client.subscribe(`${prefix}/dm/${userId}/audio`);
+
+    const allChans = [...DEFAULT_CHANNELS, ...customChannels];
+    for (const ch of allChans) {
+      if (ch.id !== 'echo') {
+        client.subscribe(`${prefix}/ch/${ch.id}/floor`);
+        client.subscribe(`${prefix}/ch/${ch.id}/audio`);
+      }
+    }
+    if (!activeTargetId.startsWith('dm:') && activeTargetId !== 'echo') {
+      client.subscribe(`${prefix}/ch/${activeTargetId}/floor`);
+      client.subscribe(`${prefix}/ch/${activeTargetId}/audio`);
+    }
+
+    client.onConnect = () => {
+      setConnected(true);
+      publishPresence(false);
+    };
+
+    client.onDisconnect = () => {
+      setConnected(false);
+    };
+
+    client.onMessage = (topic, rawPayload) => {
+      let data: Record<string, unknown>;
+      try {
+        data = JSON.parse(rawPayload) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (topic === `${prefix}/presence`) {
+        const peerId = String(data.userId || '');
+        if (!peerId) return;
+        setPeersMap((prev) => ({
+          ...prev,
+          [peerId]: {
+            userId: peerId,
+            displayName: String(data.displayName || 'Opérateur'),
+            channelId: String(data.channelId || 'general'),
+            platform: (data.platform as PeerInfo['platform']) || 'web',
+            isSpeaking: Boolean(data.isSpeaking),
+            joinedAt: prev[peerId]?.joinedAt || Date.now(),
+            lastSeen: Date.now(),
+          },
+        }));
+        return;
+      }
+
+      if (topic === `${prefix}/channels`) {
+        const ch = data.channel as ChannelSummary | undefined;
+        if (ch?.id && ch.id !== 'echo') {
+          setCustomChannels((prev) => {
+            if (prev.some((c) => c.id === ch.id) || DEFAULT_CHANNELS.some((c) => c.id === ch.id)) {
+              return prev;
+            }
+            return [...prev, ch];
+          });
+          client.subscribe(`${prefix}/ch/${ch.id}/floor`);
+          client.subscribe(`${prefix}/ch/${ch.id}/audio`);
+        }
+        return;
+      }
+
+      if (topic.endsWith('/floor')) {
+        const senderId = String(data.userId || '');
+        if (!senderId || senderId === userId) return;
+        const senderName = String(data.displayName || 'Opérateur');
+        const targetId = topic.includes('/dm/') ? `dm:${senderId}` : String(data.targetId || '');
+        const action = String(data.type || '');
+
+        if (action === 'start') {
+          incomingBuffersRef.current[senderId] = {
+            senderName,
+            chunks: [],
+            sampleRate: 16000,
+          };
+          setActiveSpeaker({ id: senderId, name: senderName, targetId, ts: Date.now() });
+          if (rogerBeepRef.current) pttAudioEngine.playTone('rx_start');
+        } else if (action === 'stop') {
+          if (activeSpeakerRef.current?.id === senderId) {
+            setActiveSpeaker(null);
+            setAudioLevel(0);
+          }
+          if (rogerBeepRef.current) pttAudioEngine.playTone('roger');
+          const rec = incomingBuffersRef.current[senderId];
+          delete incomingBuffersRef.current[senderId];
+          if (rec && rec.chunks.length > 0) {
+            const url = createWavBlobUrlFromChunks(rec.chunks, rec.sampleRate);
+            if (url) {
+              addClipToHistory({
+                id: `rx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                channelId: targetId,
+                senderId,
+                senderName: rec.senderName,
+                durationMs: Number(data.durationMs || 1000),
+                createdAt: Date.now(),
+                audioUrl: url,
+              });
+            }
+          }
+        }
+        return;
+      }
+
+      if (topic.endsWith('/audio')) {
+        const senderId = String(data.senderId || '');
+        if (!senderId || senderId === userId) return;
+        const senderName = String(data.senderName || 'Opérateur');
+        const targetId = topic.includes('/dm/') ? `dm:${senderId}` : String(data.targetId || '');
+
+        // Play audio if in same channel, OR direct message to me!
+        const shouldPlay =
+          topic.includes('/dm/') || activeTargetRef.current === targetId;
+
+        if (!shouldPlay) return;
+
+        const pcmBase64 = String(data.pcmBase64 || '');
+        const sampleRate = Number(data.sampleRate || 16000);
+        const rms = Number(data.rms || 0.2);
+
+        if (!activeSpeakerRef.current) {
+          setActiveSpeaker({ id: senderId, name: senderName, targetId, ts: Date.now() });
+        }
+        setAudioLevel(rms);
+        pttAudioEngine.enqueueIncomingPcm(pcmBase64, sampleRate);
+
+        if (!incomingBuffersRef.current[senderId]) {
+          incomingBuffersRef.current[senderId] = { senderName, chunks: [], sampleRate };
+        }
+        incomingBuffersRef.current[senderId].chunks.push(base64ToInt16(pcmBase64));
+      }
+    };
+
+    client.connect();
+
+    const heartbeat = window.setInterval(() => {
+      publishPresence(txStateRef.current === 'transmitting');
+      const now = Date.now();
+      setPeersMap((prev) => {
+        const next: typeof prev = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (now - v.lastSeen < 18000 || k === userId) {
+            next[k] = v;
+          }
+        }
+        return next;
+      });
+      if (activeSpeakerRef.current && now - activeSpeakerRef.current.ts > 18000) {
+        setActiveSpeaker(null);
+      }
+    }, 5500);
+
+    return () => {
+      window.clearInterval(heartbeat);
+      client.disconnect();
+    };
+  }, [activeTargetId, addClipToHistory, customChannels, publishPresence, teamCode, topicPrefix, userId]);
+
   const releaseWakeLock = useCallback(() => {
     if (wakeLockRef.current) {
       void wakeLockRef.current.release().catch(() => {});
@@ -279,96 +582,166 @@ export default function App() {
   }, []);
 
   const stopPtt = useCallback(async () => {
-    const current = txStateRef.current;
-    if (current === 'idle') return;
-
+    if (txStateRef.current === 'idle') return;
     txStateRef.current = 'idle';
     setTxState('idle');
+    pttAudioEngine.setTransmitting(false);
     setAudioLevel(0);
-    await pttAudioEngine.stopCapture();
     releaseWakeLock();
+
+    if ('vibrate' in navigator) {
+      try {
+        navigator.vibrate(15);
+      } catch {
+        // ignore
+      }
+    }
 
     const durationMs = txStartedAtRef.current ? Date.now() - txStartedAtRef.current : 0;
     txStartedAtRef.current = 0;
     setTxElapsedMs(0);
 
-    sendWs({
-      type: 'ptt:stop',
-      channelId: activeChannelRef.current,
-      durationMs,
-    });
-
-    if (rogerBeepRef.current && current === 'transmitting') {
+    if (rogerBeepRef.current) {
       pttAudioEngine.playTone('roger');
     }
-  }, [releaseWakeLock, sendWs]);
 
-  const beginMicStream = useCallback(async () => {
-    try {
-      pttAudioEngine.ensureContext();
-      if (backgroundKeepalive) {
-        pttAudioEngine.setBackgroundKeepalive(true);
-      }
+    const target = activeTargetRef.current;
+    const chunks = outgoingChunksRef.current;
+    outgoingChunksRef.current = [];
 
-      if ('wakeLock' in navigator) {
-        try {
-          const sentinel = await (
-            navigator as unknown as { wakeLock: { request: (t: string) => Promise<{ release: () => Promise<void> }> } }
-          ).wakeLock.request('screen');
-          wakeLockRef.current = sentinel;
-        } catch {
-          // ignore unsupported wake lock
-        }
-      }
-
-      seqRef.current = 0;
-      txStartedAtRef.current = Date.now();
-      await pttAudioEngine.startCapture((pcmBase64, sampleRate, rms) => {
-        if (txStateRef.current !== 'transmitting') return;
-        setAudioLevel(rms);
-        seqRef.current += 1;
-        sendWs({
-          type: 'ptt:audio',
-          channelId: activeChannelRef.current,
-          seq: seqRef.current,
-          sampleRate,
-          pcmBase64,
-          rms,
-        });
+    // Save local recording to history
+    const int16List = chunks.map((c) => c.int16);
+    const wavUrl = createWavBlobUrlFromChunks(int16List, 16000);
+    if (wavUrl) {
+      addClipToHistory({
+        id: `tx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        channelId: target,
+        senderId: userId,
+        senderName: `${displayName} (vous)`,
+        durationMs: Math.max(300, durationMs),
+        createdAt: Date.now(),
+        audioUrl: wavUrl,
       });
-    } catch {
-      showNotice('Accès au microphone refusé ou indisponible.');
-      await stopPtt();
     }
-  }, [backgroundKeepalive, sendWs, showNotice, stopPtt]);
 
-  const startPtt = useCallback(() => {
-    if (txStateRef.current !== 'idle') return;
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-      showNotice('Connexion radio en cours…');
+    // Echo test channel: play back user's own voice 350ms after releasing!
+    if (target === 'echo') {
+      if (chunks.length > 0) {
+        setTimeout(() => {
+          pttAudioEngine.playTone('rx_start');
+          setActiveSpeaker({ id: 'echo_bot', name: 'Echo (Test Micro)', targetId: 'echo', ts: Date.now() });
+          for (const c of chunks) {
+            pttAudioEngine.enqueueIncomingPcm(c.base64, c.sampleRate);
+          }
+          setTimeout(() => {
+            setActiveSpeaker((cur) => (cur?.id === 'echo_bot' ? null : cur));
+            if (rogerBeepRef.current) pttAudioEngine.playTone('roger');
+          }, Math.max(450, durationMs + 120));
+        }, 350);
+      }
       return;
     }
+
+    const client = mqttRef.current;
+    if (client) {
+      const prefix = topicPrefix();
+      const floorTopic = target.startsWith('dm:')
+        ? `${prefix}/dm/${target.slice(3)}/floor`
+        : `${prefix}/ch/${target}/floor`;
+      client.publish(
+        floorTopic,
+        JSON.stringify({
+          type: 'stop',
+          userId,
+          displayName,
+          targetId: target,
+          durationMs,
+        })
+      );
+      publishPresence(false);
+    }
+  }, [addClipToHistory, displayName, publishPresence, releaseWakeLock, topicPrefix, userId]);
+
+  const startPtt = useCallback(async () => {
+    if (txStateRef.current !== 'idle') return;
+
+    const target = activeTargetRef.current;
+    const spk = activeSpeakerRef.current;
+    if (spk && spk.id !== userId && spk.targetId === target && Date.now() - spk.ts < 12000) {
+      pttAudioEngine.playTone('busy');
+      showNotice(`${spk.name} est déjà en train de parler.`);
+      return;
+    }
+
     pttAudioEngine.ensureContext();
     if (backgroundKeepalive) {
       pttAudioEngine.setBackgroundKeepalive(true);
     }
-    txStateRef.current = 'requesting';
-    setTxState('requesting');
-    sendWs({
-      type: 'ptt:start',
-      channelId: activeChannelRef.current,
-    });
-  }, [backgroundKeepalive, sendWs, showNotice]);
+
+    const armed = await ensureMicArmed();
+    if (!armed) return;
+
+    if ('wakeLock' in navigator) {
+      try {
+        const sentinel = await (
+          navigator as unknown as {
+            wakeLock: { request: (t: string) => Promise<{ release: () => Promise<void> }> };
+          }
+        ).wakeLock.request('screen');
+        wakeLockRef.current = sentinel;
+      } catch {
+        // ignore
+      }
+    }
+
+    if ('vibrate' in navigator) {
+      try {
+        navigator.vibrate(25);
+      } catch {
+        // ignore
+      }
+    }
+
+    outgoingChunksRef.current = [];
+    seqRef.current = 0;
+    txStartedAtRef.current = Date.now();
+    txStateRef.current = 'transmitting';
+    setTxState('transmitting');
+    pttAudioEngine.setTransmitting(true);
+
+    if (rogerBeepRef.current) {
+      pttAudioEngine.playTone('tx_start');
+    }
+
+    if (target !== 'echo') {
+      const client = mqttRef.current;
+      if (client) {
+        const prefix = topicPrefix();
+        const floorTopic = target.startsWith('dm:')
+          ? `${prefix}/dm/${target.slice(3)}/floor`
+          : `${prefix}/ch/${target}/floor`;
+        client.publish(
+          floorTopic,
+          JSON.stringify({
+            type: 'start',
+            userId,
+            displayName,
+            targetId: target,
+          })
+        );
+        publishPresence(true);
+      }
+    }
+  }, [backgroundKeepalive, displayName, ensureMicArmed, publishPresence, showNotice, topicPrefix, userId]);
 
   const togglePtt = useCallback(() => {
     if (txStateRef.current === 'idle') {
-      startPtt();
+      void startPtt();
     } else {
       void stopPtt();
     }
   }, [startPtt, stopPtt]);
 
-  // Transmission timer
   useEffect(() => {
     if (txState !== 'transmitting') return;
     const id = window.setInterval(() => {
@@ -378,133 +751,6 @@ export default function App() {
     }, 100);
     return () => window.clearInterval(id);
   }, [txState]);
-
-  // WebSocket lifecycle with automatic reconnection
-  useEffect(() => {
-    let closed = false;
-    let reconnectTimer: number | null = null;
-    let pingTimer: number | null = null;
-    let attempt = 0;
-
-    const connect = () => {
-      if (closed) return;
-      const ws = new WebSocket(resolveWsUrl());
-      wsRef.current = ws;
-
-      ws.onopen = () => {
-        attempt = 0;
-        setWsConnected(true);
-        ws.send(
-          JSON.stringify({
-            type: 'auth:join',
-            userId,
-            displayName,
-            channelId: activeChannelRef.current,
-            platform,
-          } satisfies ClientToServerMessage)
-        );
-        pingTimer = window.setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'ping' }));
-          }
-        }, 20000);
-      };
-
-      ws.onmessage = (event) => {
-        let msg: ServerToClientMessage;
-        try {
-          msg = JSON.parse(String(event.data)) as ServerToClientMessage;
-        } catch {
-          return;
-        }
-
-        if (msg.type === 'state:init') {
-          setChannels(msg.channels);
-          setActiveChannelId(msg.activeChannelId);
-          setPeers(msg.peers);
-          setClips(msg.clips);
-          const ch = msg.channels.find((c) => c.id === msg.activeChannelId);
-          setActiveSpeaker(
-            ch?.activeSpeakerId ? { id: ch.activeSpeakerId, name: ch.activeSpeakerName || 'Opérateur' } : null
-          );
-        } else if (msg.type === 'channels:update') {
-          setChannels(msg.channels);
-        } else if (msg.type === 'peers:update') {
-          if (msg.channelId === activeChannelRef.current) {
-            setPeers(msg.peers);
-          }
-        } else if (msg.type === 'ptt:granted') {
-          if (txStateRef.current === 'requesting') {
-            txStateRef.current = 'transmitting';
-            setTxState('transmitting');
-            if (rogerBeepRef.current) {
-              pttAudioEngine.playTone('tx_start');
-            }
-            void beginMicStream();
-          }
-        } else if (msg.type === 'ptt:busy') {
-          txStateRef.current = 'idle';
-          setTxState('idle');
-          pttAudioEngine.playTone('busy');
-          showNotice(`${msg.speakerName} est déjà en train de parler.`);
-        } else if (msg.type === 'ptt:speaker') {
-          if (msg.channelId !== activeChannelRef.current) return;
-          if (msg.speakerId) {
-            setActiveSpeaker({ id: msg.speakerId, name: msg.speakerName || 'Opérateur' });
-            if (msg.speakerId !== userId && lastRxSpeakerRef.current !== msg.speakerId) {
-              lastRxSpeakerRef.current = msg.speakerId;
-              if (rogerBeepRef.current) pttAudioEngine.playTone('rx_start');
-            }
-          } else {
-            setActiveSpeaker(null);
-            setAudioLevel(0);
-            if (lastRxSpeakerRef.current && lastRxSpeakerRef.current !== userId && rogerBeepRef.current) {
-              pttAudioEngine.playTone('roger');
-            }
-            lastRxSpeakerRef.current = null;
-          }
-        } else if (msg.type === 'ptt:audio') {
-          if (msg.channelId !== activeChannelRef.current || msg.senderId === userId) return;
-          setAudioLevel(msg.rms);
-          pttAudioEngine.enqueueIncomingPcm(msg.pcmBase64, msg.sampleRate);
-        } else if (msg.type === 'clip:added') {
-          if (msg.clip.channelId !== activeChannelRef.current) return;
-          setClips((prev) => {
-            if (prev.some((c) => c.id === msg.clip.id)) return prev;
-            return [msg.clip, ...prev].slice(0, 25);
-          });
-        } else if (msg.type === 'clips:sync') {
-          if (msg.channelId === activeChannelRef.current) {
-            setClips(msg.clips);
-          }
-        }
-      };
-
-      ws.onclose = () => {
-        setWsConnected(false);
-        if (pingTimer) {
-          window.clearInterval(pingTimer);
-          pingTimer = null;
-        }
-        if (txStateRef.current !== 'idle') {
-          void stopPtt();
-        }
-        if (!closed) {
-          const delay = Math.min(8000, 700 * Math.pow(1.5, attempt));
-          attempt += 1;
-          reconnectTimer = window.setTimeout(connect, delay);
-        }
-      };
-    };
-
-    connect();
-    return () => {
-      closed = true;
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      if (pingTimer) window.clearInterval(pingTimer);
-      wsRef.current?.close();
-    };
-  }, [beginMicStream, displayName, platform, showNotice, stopPtt, userId]);
 
   // Custom keybinding & mouse side-button listener
   useEffect(() => {
@@ -520,28 +766,20 @@ export default function App() {
       e.preventDefault();
       if (e.repeat) return;
 
-      if (triggerMode === 'hold') {
-        startPtt();
-      } else {
-        togglePtt();
-      }
+      if (triggerMode === 'hold') void startPtt();
+      else togglePtt();
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
       if (triggerMode !== 'hold') return;
-      if (e.code === binding.code) {
-        void stopPtt();
-      }
+      if (e.code === binding.code) void stopPtt();
     };
 
     const handleMouseDown = (e: MouseEvent) => {
       if (binding.mouseButton === undefined || e.button !== binding.mouseButton) return;
       e.preventDefault();
-      if (triggerMode === 'hold') {
-        startPtt();
-      } else {
-        togglePtt();
-      }
+      if (triggerMode === 'hold') void startPtt();
+      else togglePtt();
     };
 
     const handleMouseUp = (e: MouseEvent) => {
@@ -553,7 +791,6 @@ export default function App() {
     };
 
     const handleBlur = () => {
-      // Release hold-mode PTT if window loses focus (unless using Electron global shortcut)
       if (triggerMode === 'hold' && !isDesktopApp && txStateRef.current !== 'idle') {
         void stopPtt();
       }
@@ -574,7 +811,6 @@ export default function App() {
     };
   }, [binding, isDesktopApp, startPtt, stopPtt, togglePtt, triggerMode]);
 
-  // Electron OS-wide globalShortcut callback
   useEffect(() => {
     if (!window.voxlinkDesktop?.onGlobalPttPressed) return;
     return window.voxlinkDesktop.onGlobalPttPressed(() => {
@@ -582,13 +818,53 @@ export default function App() {
     });
   }, [togglePtt]);
 
-  // MediaSession integration for Samsung Bluetooth headset / lock screen controls
+  const channels = useMemo(() => {
+    const merged = [...DEFAULT_CHANNELS, ...customChannels];
+    const peers = Object.values(peersMap);
+    return merged.map((ch) => ({
+      ...ch,
+      memberCount:
+        ch.id === 'echo'
+          ? 1
+          : peers.filter((p) => p.channelId === ch.id).length,
+      activeSpeakerId:
+        activeSpeaker && activeSpeaker.targetId === ch.id ? activeSpeaker.id : null,
+      activeSpeakerName:
+        activeSpeaker && activeSpeaker.targetId === ch.id ? activeSpeaker.name : null,
+    }));
+  }, [activeSpeaker, customChannels, peersMap]);
+
+  const onlineContacts = useMemo(
+    () => Object.values(peersMap).sort((a, b) => (a.userId === userId ? -1 : b.lastSeen - a.lastSeen)),
+    [peersMap, userId]
+  );
+
+  const activeChannel = useMemo(
+    () => channels.find((c) => c.id === activeTargetId) || null,
+    [activeTargetId, channels]
+  );
+
+  const activeContact = useMemo(() => {
+    if (!activeTargetId.startsWith('dm:')) return null;
+    const pid = activeTargetId.slice(3);
+    return peersMap[pid] || { userId: pid, displayName: 'Contact', channelId: '', platform: 'web' as const, isSpeaking: false, joinedAt: 0 };
+  }, [activeTargetId, peersMap]);
+
+  const activeTitle = activeContact
+    ? `Privé : ${activeContact.displayName}`
+    : activeChannel?.name || 'Canal Général';
+
+  // MediaSession metadata for Samsung Bluetooth / lock screen
   useEffect(() => {
     if (!('mediaSession' in navigator)) return;
-    const channelObj = channels.find((c) => c.id === activeChannelId);
     navigator.mediaSession.metadata = new MediaMetadata({
-      title: channelObj ? `${channelObj.name} (${channelObj.frequency} MHz)` : 'VoxLink PTT',
-      artist: txState === 'transmitting' ? 'Transmission micro active' : activeSpeaker ? `Réception : ${activeSpeaker.name}` : 'En écoute',
+      title: activeTitle,
+      artist:
+        txState === 'transmitting'
+          ? 'Transmission micro active'
+          : activeSpeaker
+          ? `Réception : ${activeSpeaker.name}`
+          : 'En écoute',
       album: 'VoxLink Radio',
     });
 
@@ -597,43 +873,43 @@ export default function App() {
       navigator.mediaSession.setActionHandler('pause', () => togglePtt());
       navigator.mediaSession.setActionHandler('nexttrack', () => togglePtt());
     }
-  }, [activeChannelId, activeSpeaker, backgroundKeepalive, channels, togglePtt, txState]);
+  }, [activeSpeaker, activeTitle, backgroundKeepalive, togglePtt, txState]);
 
-  const activeChannel = useMemo(
-    () => channels.find((c) => c.id === activeChannelId) || channels[0],
-    [activeChannelId, channels]
-  );
-
-  // Sync Floating Picture-in-Picture mini-radio UI when open
+  // Sync Floating Picture-in-Picture window
   const updatePipContent = useCallback(() => {
     const pipWin = pipWindowRef.current;
     if (!pipWin || pipWin.closed) return;
     const statusEl = pipWin.document.getElementById('vox-pip-status');
     const btnEl = pipWin.document.getElementById('vox-pip-ptt');
     const chanEl = pipWin.document.getElementById('vox-pip-channel');
-    if (chanEl && activeChannel) {
-      chanEl.textContent = `${activeChannel.name} · ${activeChannel.frequency} MHz`;
-    }
+    if (chanEl) chanEl.textContent = activeTitle;
     if (statusEl) {
       statusEl.textContent =
         txState === 'transmitting'
-          ? `Émission en cours (${formatDuration(txElapsedMs)})`
+          ? `Émission (${formatDuration(txElapsedMs)})`
           : activeSpeaker && activeSpeaker.id !== userId
           ? `Réception : ${activeSpeaker.name}`
           : 'Canal libre — en écoute';
     }
     if (btnEl) {
-      const isTx = txState === 'transmitting' || txState === 'requesting';
+      const isTx = txState === 'transmitting';
       btnEl.textContent = isTx ? 'MICRO ACTIF — RELÂCHER' : 'PARLER (PTT)';
       btnEl.style.background = isTx ? '#FF4D2D' : '#1E2330';
     }
-  }, [activeChannel, activeSpeaker, txElapsedMs, txState, userId]);
+  }, [activeSpeaker, activeTitle, txElapsedMs, txState, userId]);
 
   useEffect(() => {
     updatePipContent();
   }, [updatePipContent]);
 
   const openFloatingPip = async () => {
+    if (isDesktopApp && window.voxlinkDesktop?.setMiniMode) {
+      const next = !miniMode;
+      setMiniMode(next);
+      await window.voxlinkDesktop.setMiniMode(next);
+      return;
+    }
+
     if (!window.documentPictureInPicture) {
       showNotice('Fenêtre flottante disponible sur Chrome/Edge Desktop et ChromeOS.');
       return;
@@ -651,10 +927,10 @@ export default function App() {
       pipWin.document.body.innerHTML = `
         <div style="margin:0;padding:16px;font-family:system-ui,sans-serif;background:#0C0E12;color:#F8FAFC;height:100vh;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between;">
           <div>
-            <div style="font-size:12px;color:#94A3B8;font-weight:600;" id="vox-pip-channel">${activeChannel?.name || 'VoxLink PTT'}</div>
+            <div style="font-size:13px;color:#94A3B8;font-weight:600;" id="vox-pip-channel">${activeTitle}</div>
             <div style="margin-top:6px;font-size:14px;font-weight:600;" id="vox-pip-status">En écoute</div>
           </div>
-          <button id="vox-pip-ptt" style="width:100%;height:76px;border-radius:14px;border:1px solid rgba(255,255,255,0.14);background:#1E2330;color:#fff;font-weight:700;font-size:14px;cursor:pointer;">
+          <button id="vox-pip-ptt" style="width:100%;height:80px;border-radius:14px;border:1px solid rgba(255,255,255,0.14);background:#1E2330;color:#fff;font-weight:700;font-size:14px;cursor:pointer;">
             PARLER (PTT)
           </button>
         </div>
@@ -662,7 +938,7 @@ export default function App() {
       const btn = pipWin.document.getElementById('vox-pip-ptt');
       if (btn) {
         btn.addEventListener('pointerdown', () => {
-          if (triggerMode === 'hold') startPtt();
+          if (triggerMode === 'hold') void startPtt();
           else togglePtt();
         });
         btn.addEventListener('pointerup', () => {
@@ -678,31 +954,51 @@ export default function App() {
     }
   };
 
-  const handleSwitchChannel = (channelId: string) => {
-    if (channelId === activeChannelId) return;
-    if (txStateRef.current !== 'idle') {
-      void stopPtt();
+  const handleSelectTarget = (targetId: string) => {
+    if (targetId === activeTargetId) {
+      setActiveTab('radio');
+      return;
     }
-    setActiveChannelId(channelId);
-    setActiveSpeaker(null);
-    sendWs({ type: 'channel:switch', channelId });
+    if (txStateRef.current !== 'idle') void stopPtt();
+    setActiveTargetId(targetId);
     setActiveTab('radio');
+    if (mqttRef.current && !targetId.startsWith('dm:') && targetId !== 'echo') {
+      mqttRef.current.subscribe(`${topicPrefix()}/ch/${targetId}/floor`);
+      mqttRef.current.subscribe(`${topicPrefix()}/ch/${targetId}/audio`);
+    }
+    publishPresence(false);
   };
 
   const handleCreateChannel = (e: React.FormEvent) => {
     e.preventDefault();
     const clean = newChannelName.trim();
     if (!clean) return;
-    sendWs({
-      type: 'channel:create',
+    const slug = clean
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+    const id = slug || `canal-${Date.now().toString(36)}`;
+    const newChan: ChannelSummary = {
+      id,
       name: clean,
       frequency: newChannelFreq.trim() || '446.094',
-      description: newChannelDesc.trim() || 'Canal personnalisé',
-    });
+      description: newChannelDesc.trim() || 'Canal partagé',
+      memberCount: 1,
+      activeSpeakerId: null,
+      activeSpeakerName: null,
+    };
+
+    setCustomChannels((prev) => (prev.some((c) => c.id === id) ? prev : [...prev, newChan]));
+    const prefix = topicPrefix();
+    mqttRef.current?.subscribe(`${prefix}/ch/${id}/floor`);
+    mqttRef.current?.subscribe(`${prefix}/ch/${id}/audio`);
+    mqttRef.current?.publish(`${prefix}/channels`, JSON.stringify({ channel: newChan }));
     setNewChannelName('');
     setNewChannelDesc('');
     setShowCreateChannel(false);
-    setActiveTab('radio');
+    handleSelectTarget(id);
   };
 
   const handleSaveName = (e: React.FormEvent) => {
@@ -711,13 +1007,16 @@ export default function App() {
     if (!clean) return;
     setDisplayName(clean);
     setEditingName(false);
-    sendWs({
-      type: 'auth:join',
-      userId,
-      displayName: clean,
-      channelId: activeChannelId,
-      platform,
-    });
+    setTimeout(() => publishPresence(false), 50);
+  };
+
+  const handleSaveTeam = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = draftTeam.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    if (!clean) return;
+    setTeamCode(clean);
+    setPeersMap({});
+    setEditingTeam(false);
   };
 
   const togglePlayClip = (clip: VoiceClipMeta) => {
@@ -728,13 +1027,8 @@ export default function App() {
       return;
     }
 
-    if (clipAudioRef.current) {
-      clipAudioRef.current.pause();
-    }
-    const audioSrc = clip.audioUrl.startsWith('http')
-      ? clip.audioUrl
-      : `${resolveServerOrigin()}${clip.audioUrl}`;
-    const audio = new Audio(audioSrc);
+    if (clipAudioRef.current) clipAudioRef.current.pause();
+    const audio = new Audio(clip.audioUrl);
     audio.volume = speakerMuted ? 0 : volume;
     clipAudioRef.current = audio;
     setPlayingClipId(clip.id);
@@ -744,7 +1038,6 @@ export default function App() {
     };
     audio.onerror = () => {
       setPlayingClipId(null);
-      showNotice('Ce message vocal a expiré du serveur.');
     };
     void audio.play();
   };
@@ -760,144 +1053,185 @@ export default function App() {
     { id: 'platforms', label: 'Multi-OS', icon: Layers },
   ];
 
-  const renderChannelList = () => (
+  const renderChannelsAndContacts = () => (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-          Canaux actifs
-        </h2>
+      <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-[#151820] border border-slate-200 dark:border-white/10">
         <button
           type="button"
-          onClick={() => setShowCreateChannel((v) => !v)}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-white/10 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/5 min-h-[36px]"
+          onClick={() => setListTab('channels')}
+          className={`rounded-lg py-2 px-3 text-xs font-semibold transition-colors min-h-[38px] ${
+            listTab === 'channels'
+              ? 'bg-white dark:bg-[#1E2330] text-slate-900 dark:text-white shadow-sm'
+              : 'text-slate-600 dark:text-slate-400'
+          }`}
         >
-          <Plus className="h-3.5 w-3.5" />
-          Nouveau
+          Canaux ({channels.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setListTab('contacts')}
+          className={`rounded-lg py-2 px-3 text-xs font-semibold transition-colors min-h-[38px] ${
+            listTab === 'contacts'
+              ? 'bg-white dark:bg-[#1E2330] text-slate-900 dark:text-white shadow-sm'
+              : 'text-slate-600 dark:text-slate-400'
+          }`}
+        >
+          Contacts ({onlineContacts.length})
         </button>
       </div>
 
-      {showCreateChannel && (
-        <form
-          onSubmit={handleCreateChannel}
-          className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#0C0E12] p-3.5 space-y-2.5"
-        >
-          <input
-            type="text"
-            value={newChannelName}
-            onChange={(e) => setNewChannelName(e.target.value)}
-            placeholder="Nom du canal (ex: Chantier Nord)"
-            maxLength={32}
-            required
-            className="w-full rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] px-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:border-[#FF4D2D]"
-          />
-          <div className="grid grid-cols-2 gap-2">
-            <input
-              type="text"
-              value={newChannelFreq}
-              onChange={(e) => setNewChannelFreq(e.target.value)}
-              placeholder="Fréquence MHz"
-              maxLength={12}
-              className="w-full rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] px-3 py-2 font-mono text-xs text-slate-900 dark:text-white outline-none focus:border-[#FF4D2D]"
-            />
-            <input
-              type="text"
-              value={newChannelDesc}
-              onChange={(e) => setNewChannelDesc(e.target.value)}
-              placeholder="Description"
-              maxLength={60}
-              className="w-full rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] px-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:border-[#FF4D2D]"
-            />
-          </div>
-          <div className="flex items-center justify-end gap-2">
+      {listTab === 'channels' ? (
+        <>
+          <div className="flex items-center justify-between">
+            <h2 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+              Canaux & Test Écho
+            </h2>
             <button
               type="button"
-              onClick={() => setShowCreateChannel(false)}
-              className="rounded-lg px-3 py-1.5 text-xs font-medium text-slate-500 hover:text-slate-800 dark:hover:text-white"
+              onClick={() => setShowCreateChannel((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-white/10 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/5 min-h-[34px]"
             >
-              Annuler
-            </button>
-            <button
-              type="submit"
-              className="rounded-lg bg-[#FF4D2D] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#e54325]"
-            >
-              Créer
+              <Plus className="h-3.5 w-3.5" />
+              Nouveau
             </button>
           </div>
-        </form>
-      )}
 
-      <div className="divide-y divide-slate-200 dark:divide-white/8 rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] overflow-hidden">
-        {channels.map((ch) => {
-          const selected = ch.id === activeChannelId;
-          return (
-            <button
-              key={ch.id}
-              type="button"
-              onClick={() => handleSwitchChannel(ch.id)}
-              className={`w-full text-left px-4 py-3.5 transition-colors flex items-center justify-between gap-3 min-h-[56px] ${
-                selected
-                  ? 'bg-[#FF4D2D]/10 dark:bg-[#FF4D2D]/12'
-                  : 'hover:bg-slate-50 dark:hover:bg-white/[0.03]'
-              }`}
+          {showCreateChannel && (
+            <form
+              onSubmit={handleCreateChannel}
+              className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#0C0E12] p-3.5 space-y-2.5"
             >
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`text-sm font-semibold truncate ${
-                      selected ? 'text-[#FF4D2D]' : 'text-slate-900 dark:text-white'
-                    }`}
-                  >
-                    {ch.name}
-                  </span>
-                </div>
-                <div className="mt-0.5 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                  <span className="font-mono">{ch.frequency} MHz</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{ch.memberCount} en ligne</span>
-                </div>
+              <input
+                type="text"
+                value={newChannelName}
+                onChange={(e) => setNewChannelName(e.target.value)}
+                placeholder="Nom du canal (ex: Équipe B)"
+                maxLength={32}
+                required
+                className="w-full rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] px-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:border-[#FF4D2D]"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={newChannelFreq}
+                  onChange={(e) => setNewChannelFreq(e.target.value)}
+                  placeholder="Fréquence"
+                  maxLength={12}
+                  className="w-full rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] px-3 py-2 font-mono text-xs text-slate-900 dark:text-white outline-none focus:border-[#FF4D2D]"
+                />
+                <input
+                  type="text"
+                  value={newChannelDesc}
+                  onChange={(e) => setNewChannelDesc(e.target.value)}
+                  placeholder="Description"
+                  maxLength={60}
+                  className="w-full rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] px-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:border-[#FF4D2D]"
+                />
               </div>
-              {ch.activeSpeakerName && (
-                <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">
-                  Parle
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCreateChannel(false)}
+                  className="rounded-lg px-3 py-1.5 text-xs font-medium text-slate-500"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-lg bg-[#FF4D2D] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#e54325]"
+                >
+                  Créer
+                </button>
+              </div>
+            </form>
+          )}
 
-      <div className="rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] p-4">
-        <div className="flex items-center justify-between">
-          <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-            Opérateurs sur ce canal ({peers.length})
-          </h3>
-        </div>
-        <div className="mt-3 divide-y divide-slate-100 dark:divide-white/8">
-          {peers.length === 0 ? (
-            <div className="py-3 text-xs text-slate-500 dark:text-slate-400">
-              Aucun autre opérateur connecté pour le moment.
+          <div className="divide-y divide-slate-200 dark:divide-white/8 rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] overflow-hidden">
+            {channels.map((ch) => {
+              const selected = ch.id === activeTargetId;
+              const isEcho = ch.id === 'echo';
+              return (
+                <button
+                  key={ch.id}
+                  type="button"
+                  onClick={() => handleSelectTarget(ch.id)}
+                  className={`w-full text-left px-4 py-3.5 transition-colors flex items-center justify-between gap-3 min-h-[56px] ${
+                    selected
+                      ? 'bg-[#FF4D2D]/10 dark:bg-[#FF4D2D]/12'
+                      : 'hover:bg-slate-50 dark:hover:bg-white/[0.03]'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      {isEcho && <Headphones className="h-3.5 w-3.5 text-[#FF4D2D] shrink-0" />}
+                      <span
+                        className={`text-sm font-semibold truncate ${
+                          selected ? 'text-[#FF4D2D]' : 'text-slate-900 dark:text-white'
+                        }`}
+                      >
+                        {ch.name}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <span className="font-mono">{ch.frequency}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{isEcho ? 'Test local' : `${ch.memberCount} en ligne`}</span>
+                    </div>
+                  </div>
+                  {ch.activeSpeakerName && (
+                    <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">
+                      Parle
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </>
+      ) : (
+        <div className="rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] divide-y divide-slate-100 dark:divide-white/8 overflow-hidden">
+          {onlineContacts.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+              Aucun contact en ligne sur le réseau « {teamCode} ».
             </div>
           ) : (
-            peers.map((peer) => (
-              <div key={peer.userId} className="flex items-center justify-between gap-2 py-2.5">
-                <div className="min-w-0">
-                  <div className="text-sm font-medium text-slate-900 dark:text-white truncate">
-                    {peer.displayName} {peer.userId === userId ? '(vous)' : ''}
+            onlineContacts.map((peer) => {
+              const isSelf = peer.userId === userId;
+              const dmId = `dm:${peer.userId}`;
+              const selected = activeTargetId === dmId;
+              return (
+                <button
+                  key={peer.userId}
+                  type="button"
+                  disabled={isSelf}
+                  onClick={() => !isSelf && handleSelectTarget(dmId)}
+                  className={`w-full text-left px-4 py-3 flex items-center justify-between gap-2 min-h-[56px] ${
+                    selected
+                      ? 'bg-[#FF4D2D]/10'
+                      : isSelf
+                      ? 'opacity-75 cursor-default'
+                      : 'hover:bg-slate-50 dark:hover:bg-white/[0.03]'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-slate-900 dark:text-white truncate">
+                      {peer.displayName} {isSelf ? '(vous)' : ''}
+                    </div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                      {platformLabel(peer.platform)}
+                    </div>
                   </div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400">
-                    {platformLabel(peer.platform)}
-                  </div>
-                </div>
-                {peer.isSpeaking && (
-                  <span className="text-xs font-semibold text-[#FF4D2D] shrink-0">
-                    Émission
-                  </span>
-                )}
-              </div>
-            ))
+                  {peer.isSpeaking ? (
+                    <span className="text-xs font-semibold text-[#FF4D2D] shrink-0">Parle</span>
+                  ) : !isSelf ? (
+                    <MessageSquare className="h-4 w-4 text-slate-400 shrink-0" />
+                  ) : null}
+                </button>
+              );
+            })
           )}
         </div>
-      </div>
+      )}
     </div>
   );
 
@@ -905,16 +1239,16 @@ export default function App() {
     <div className="rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] p-4 space-y-3">
       <div className="flex items-center justify-between">
         <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-          Historique des voix
+          Messages vocaux
         </h3>
         <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
-          {clips.length} messages
+          {clips.length} récents
         </span>
       </div>
 
       {clips.length === 0 ? (
         <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
-          Aucune transmission enregistrée sur ce canal. Maintenez le bouton PTT pour parler.
+          Testez votre micro sur « Echo (Test Micro) » ou parlez sur un canal pour voir l’historique ici.
         </div>
       ) : (
         <div className="divide-y divide-slate-100 dark:divide-white/8 max-h-[420px] overflow-y-auto">
@@ -954,7 +1288,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F4F5F7] dark:bg-[#0C0E12] text-slate-900 dark:text-slate-100">
-      {/* Top Bar Contract: Zone 1 (Wordmark) — Zone 2 (Single-line links) — Zone 3 (1 primary action) */}
       <header className="sticky top-0 z-30 h-14 border-b border-slate-200 dark:border-white/10 bg-white/90 dark:bg-[#0C0E12]/90 backdrop-blur-md">
         <div className="mx-auto flex h-full max-w-7xl items-center justify-between gap-8 px-4 sm:px-6">
           <a
@@ -968,52 +1301,51 @@ export default function App() {
             VoxLink
           </a>
 
-          <nav className="hidden lg:flex items-center gap-6">
-            {navItems.map((item) => {
-              const active = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveTab(item.id)}
-                  className={`text-sm font-medium transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 ${
-                    active
-                      ? 'border-[#FF4D2D] text-slate-900 dark:text-white'
-                      : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              );
-            })}
-          </nav>
+          {!miniMode && (
+            <nav className="hidden lg:flex items-center gap-6">
+              {navItems.map((item) => {
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveTab(item.id)}
+                    className={`text-sm font-medium transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 ${
+                      active
+                        ? 'border-[#FF4D2D] text-slate-900 dark:text-white'
+                        : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </nav>
+          )}
 
           <div className="flex items-center gap-3 shrink-0">
             <PWAInstallButton />
-            {pipSupported && (
+            {(pipSupported || isDesktopApp) && (
               <button
                 type="button"
                 onClick={() => void openFloatingPip()}
-                className="hidden sm:inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-white/15 px-3.5 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-white/5 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-white/15 px-3.5 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-white/5 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
-                Mode flottant
+                {isDesktopApp ? (miniMode ? 'Agrandir' : 'Mini-mode') : 'Mode flottant'}
               </button>
             )}
           </div>
         </div>
       </header>
 
-      {/* Main Content */}
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 sm:px-6 py-5 pb-24 lg:pb-8">
-        {/* Workspace Toolbar (below Top Bar) */}
+        {/* Workspace Toolbar */}
         <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-white/10 pb-4">
           <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-slate-400">
-            <span className={wsConnected ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-amber-500 font-semibold'}>
-              {wsConnected ? 'Réseau connecté' : 'Reconnexion…'}
+            <span className={connected ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-amber-500 font-semibold'}>
+              {connected ? 'Réseau en ligne' : 'Connexion…'}
             </span>
-            <span aria-hidden="true">·</span>
-            <span>{platformLabel(platform)}</span>
             <span aria-hidden="true">·</span>
             {editingName ? (
               <form onSubmit={handleSaveName} className="inline-flex items-center gap-1.5">
@@ -1046,16 +1378,58 @@ export default function App() {
                 <span>{displayName}</span>
               </button>
             )}
+            <span aria-hidden="true">·</span>
+            {editingTeam ? (
+              <form onSubmit={handleSaveTeam} className="inline-flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={draftTeam}
+                  onChange={(e) => setDraftTeam(e.target.value)}
+                  maxLength={24}
+                  autoFocus
+                  placeholder="Code équipe"
+                  className="rounded border border-slate-300 dark:border-white/20 bg-white dark:bg-[#151820] px-2 py-1 font-mono text-xs text-slate-900 dark:text-white outline-none focus:border-[#FF4D2D]"
+                />
+                <button
+                  type="submit"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded bg-[#FF4D2D] text-white"
+                  aria-label="Valider le code réseau"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setDraftTeam(teamCode);
+                  setEditingTeam(true);
+                }}
+                className="font-mono hover:text-[#FF4D2D] transition-colors"
+              >
+                Équipe : {teamCode}
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
+            {!micArmed && (
+              <button
+                type="button"
+                onClick={() => void ensureMicArmed()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#FF4D2D]/40 bg-[#FF4D2D]/10 px-3 py-1.5 text-xs font-semibold text-[#FF4D2D] hover:bg-[#FF4D2D]/20 min-h-[38px]"
+              >
+                <Mic className="h-3.5 w-3.5" />
+                <span>Armer le micro</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setSpeakerMuted((m) => !m)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-white/5 min-h-[38px]"
             >
               {speakerMuted ? <VolumeX className="h-3.5 w-3.5 text-amber-500" /> : <Volume2 className="h-3.5 w-3.5" />}
-              <span>{speakerMuted ? 'Muet' : 'Haut-parleur'}</span>
+              <span className="hidden sm:inline">{speakerMuted ? 'Muet' : 'Haut-parleur'}</span>
             </button>
             <button
               type="button"
@@ -1110,29 +1484,32 @@ export default function App() {
           </div>
         )}
 
-        {/* Radio Transceiver View (3-column on desktop, thumb-first on mobile) */}
         {activeTab === 'radio' && (
-          <div className="grid grid-cols-1 lg:grid-cols-[270px_1fr_320px] gap-6 items-start">
-            {/* Desktop Left Column: Channels & Peers */}
-            <aside className="hidden lg:block">{renderChannelList()}</aside>
+          <div className={`grid grid-cols-1 ${miniMode ? '' : 'lg:grid-cols-[280px_1fr_320px]'} gap-6 items-start`}>
+            {!miniMode && <aside className="hidden lg:block">{renderChannelsAndContacts()}</aside>}
 
-            {/* Center Focal Anchor: Active PTT Transceiver */}
-            <section className="rounded-3xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] p-6 sm:p-8 flex flex-col justify-between min-h-[480px]">
+            <section className="rounded-3xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] p-6 sm:p-8 flex flex-col justify-between min-h-[460px]">
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div>
                   <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white text-balance">
-                    {activeChannel ? activeChannel.name : 'Canal Général'}
+                    {activeTitle}
                   </h1>
                   <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                    <span className="font-mono font-medium text-slate-700 dark:text-slate-300">
-                      {activeChannel?.frequency || '146.520'} MHz
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>{peers.length} connecté{peers.length > 1 ? 's' : ''}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="truncate max-w-[260px]">
-                      {activeChannel?.description || 'Fréquence ouverte'}
-                    </span>
+                    {activeContact ? (
+                      <span>Appel direct 1-à-1 · {platformLabel(activeContact.platform)}</span>
+                    ) : (
+                      <>
+                        <span className="font-mono font-medium text-slate-700 dark:text-slate-300">
+                          {activeChannel?.frequency || '146.520'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {activeTargetId === 'echo'
+                            ? 'Test local instantané'
+                            : `${activeChannel?.memberCount || 0} en ligne`}
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
 
@@ -1148,7 +1525,6 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Acoustic Waveform & Live TX/RX Indicator */}
               <div className="my-6 rounded-2xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#0C0E12] p-4">
                 <div className="mb-2 flex items-center justify-between text-xs">
                   <span
@@ -1162,14 +1538,14 @@ export default function App() {
                   >
                     {txState === 'transmitting'
                       ? 'Émission en direct'
-                      : txState === 'requesting'
-                      ? 'Ouverture du canal…'
                       : isReceiving
                       ? `Réception : ${activeSpeaker?.name}`
-                      : 'En veille — canal libre'}
+                      : micArmed
+                      ? 'Micro prêt — en écoute'
+                      : 'En veille — appuyez pour parler'}
                   </span>
                   <span className="font-mono text-slate-500 dark:text-slate-400">
-                    {txState === 'transmitting' ? formatDuration(txElapsedMs) : '16 kHz PCM'}
+                    {txState === 'transmitting' ? formatDuration(txElapsedMs) : '16 kHz'}
                   </span>
                 </div>
                 <WaveformVisualizer
@@ -1179,37 +1555,28 @@ export default function App() {
                 />
               </div>
 
-              {/* Giant Tactile PTT Button in Natural Thumb Zone */}
               <div className="flex flex-col items-center justify-center py-2">
                 <button
                   type="button"
-                  aria-pressed={txState !== 'idle'}
+                  aria-pressed={txState === 'transmitting'}
                   onPointerDown={(e) => {
                     if (triggerMode === 'hold') {
                       e.currentTarget.setPointerCapture(e.pointerId);
-                      startPtt();
+                      void startPtt();
                     }
                   }}
                   onPointerUp={() => {
-                    if (triggerMode === 'hold') {
-                      void stopPtt();
-                    }
+                    if (triggerMode === 'hold') void stopPtt();
                   }}
                   onPointerCancel={() => {
-                    if (triggerMode === 'hold') {
-                      void stopPtt();
-                    }
+                    if (triggerMode === 'hold') void stopPtt();
                   }}
                   onClick={() => {
-                    if (triggerMode === 'toggle') {
-                      togglePtt();
-                    }
+                    if (triggerMode === 'toggle') togglePtt();
                   }}
                   className={`relative select-none touch-none flex h-44 w-44 sm:h-48 sm:w-48 flex-col items-center justify-center rounded-full border-4 transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#FF4D2D] ${
                     txState === 'transmitting'
                       ? 'scale-[0.97] border-[#FF4D2D] bg-[#FF4D2D] text-white shadow-xl shadow-[#FF4D2D]/30'
-                      : txState === 'requesting'
-                      ? 'border-amber-500 bg-amber-500/20 text-amber-500'
                       : isReceiving
                       ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
                       : 'border-slate-300 dark:border-white/15 bg-slate-100 dark:bg-[#1E2330] text-slate-900 dark:text-white hover:border-[#FF4D2D]/60 active:scale-[0.97]'
@@ -1236,20 +1603,17 @@ export default function App() {
                 <p className="mt-4 text-center text-xs text-slate-500 dark:text-slate-400">
                   {triggerMode === 'hold'
                     ? `Maintenez ${formatKeybinding(binding)} ou le bouton central pour émettre.`
-                    : `Appuyez une fois sur ${formatKeybinding(binding)} pour parler en main libre.`}
+                    : `Appuyez sur ${formatKeybinding(binding)} pour parler en main libre.`}
                 </p>
               </div>
             </section>
 
-            {/* Desktop Right Column: Clips + Quick Background Controls */}
-            <aside className="space-y-5">
-              {renderClipHistory()}
-            </aside>
+            {!miniMode && <aside className="space-y-5">{renderClipHistory()}</aside>}
           </div>
         )}
 
         {activeTab === 'channels' && (
-          <div className="mx-auto max-w-2xl">{renderChannelList()}</div>
+          <div className="mx-auto max-w-2xl">{renderChannelsAndContacts()}</div>
         )}
 
         {activeTab === 'keybind' && (
@@ -1286,7 +1650,6 @@ export default function App() {
         )}
       </main>
 
-      {/* Mobile Fixed Bottom Thumb-Zone Nav Bar (strictly <= 15% mobile viewport together with 56px top bar) */}
       <nav
         aria-label="Navigation principale"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 dark:border-white/10 bg-white/95 dark:bg-[#0C0E12]/95 backdrop-blur-md pb-safe"
@@ -1301,9 +1664,7 @@ export default function App() {
                 type="button"
                 onClick={() => setActiveTab(item.id)}
                 className={`flex flex-col items-center justify-center min-h-[44px] text-[11px] font-medium transition-colors ${
-                  active
-                    ? 'text-[#FF4D2D]'
-                    : 'text-slate-500 dark:text-slate-400'
+                  active ? 'text-[#FF4D2D]' : 'text-slate-500 dark:text-slate-400'
                 }`}
               >
                 <Icon className="h-5 w-5" />
