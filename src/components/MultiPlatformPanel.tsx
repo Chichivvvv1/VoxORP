@@ -35,37 +35,42 @@ git tag v1.0.0 && git push origin v1.0.0`;
     {
       name: 'Samsung / Android',
       icon: Smartphone,
-      format: 'PWA + APK Capacitor',
+      format: 'VoxLink-Android-Samsung.apk',
+      downloadUrl: 'https://github.com/Chichivvvv1/VoxORP/releases/latest/download/VoxLink-Android-Samsung.apk',
       details:
-        'Installation directe depuis Chrome/Samsung Internet, service audio en arrière-plan, compatibilité boutons casque Bluetooth et APK généré par GitHub Actions.',
+        'Un seul fichier APK universel pour Samsung et Android, avec écoute en arrière-plan et boutons casque Bluetooth.',
     },
     {
       name: 'ChromeOS',
       icon: Laptop,
-      format: 'PWA Standalone + Fenêtre flottante',
+      format: 'PWA intégrée (sans fichier)',
+      downloadUrl: '',
       details:
-        'Application installable dans le lanceur Chromebook avec widget flottant Picture-in-Picture par-dessus vos autres fenêtres.',
+        'Cliquez sur « Installer l’app » dans Chrome sur Chromebook, avec widget flottant par-dessus vos autres fenêtres.',
     },
     {
       name: 'Windows 10 / 11',
       icon: Monitor,
-      format: 'Installateur .exe / Portable',
+      format: 'VoxLink-Windows-Setup.exe',
+      downloadUrl: 'https://github.com/Chichivvvv1/VoxORP/releases/latest/download/VoxLink-Windows-Setup.exe',
       details:
-        'Client Desktop Electron avec raccourci clavier global actif même en plein écran dans un autre logiciel ou jeu.',
+        'Un seul installateur .exe avec raccourci clavier PTT global (actif dans n’importe quelle app) et mises à jour automatiques.',
     },
     {
-      name: 'Linux (AppImage / .deb)',
+      name: 'Linux',
       icon: Terminal,
-      format: '.AppImage & .deb (x64 / arm64)',
+      format: 'VoxLink-Linux.AppImage',
+      downloadUrl: 'https://github.com/Chichivvvv1/VoxORP/releases/latest/download/VoxLink-Linux.AppImage',
       details:
-        'Paquet universel AppImage et paquet Debian/Ubuntu incluant icône barre système et raccourci PTT global.',
+        'Un seul fichier AppImage compatible Ubuntu, Debian, Fedora et Arch, avec mises à jour automatiques.',
     },
     {
       name: 'macOS (Apple Silicon & Intel)',
       icon: Laptop,
-      format: 'Image disque .dmg (Universal)',
+      format: 'VoxLink-macOS-Universal.zip',
+      downloadUrl: 'https://github.com/Chichivvvv1/VoxORP/releases/latest/download/VoxLink-macOS-Universal.zip',
       details:
-        'Build natif Electron universel avec accès micro CoreAudio, barre de menu et mode fenêtre toujours au premier plan.',
+        'Un seul fichier universel pour tous les Mac (M1/M2/M3/M4 et Intel) avec mises à jour automatiques.',
     },
   ];
 
@@ -116,18 +121,18 @@ git tag v1.0.0 && git push origin v1.0.0`;
           return (
             <div
               key={item.name}
-              className="rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] p-5 flex flex-col justify-between gap-3"
+              className="rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#151820] p-5 flex flex-col justify-between gap-4"
             >
               <div>
                 <div className="flex items-center gap-3">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-100 dark:bg-white/5 text-[#FF4D2D]">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-100 dark:bg-white/5 text-[#FF4D2D] shrink-0">
                     <Icon className="h-5 w-5" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
                       {item.name}
                     </h4>
-                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                    <div className="font-mono text-xs text-slate-500 dark:text-slate-400 truncate">
                       {item.format}
                     </div>
                   </div>
@@ -136,6 +141,14 @@ git tag v1.0.0 && git push origin v1.0.0`;
                   {item.details}
                 </p>
               </div>
+              {item.downloadUrl && (
+                <a
+                  href={item.downloadUrl}
+                  className="inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-white/15 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-white/5 transition-colors min-h-[40px]"
+                >
+                  Télécharger
+                </a>
+              )}
             </div>
           );
         })}

@@ -18,13 +18,13 @@ npm install
 npm run dev
 ```
 
-## Releases automatiques GitHub (Windows, macOS, Linux, Android)
+## Releases automatiques GitHub (1 fichier par plateforme)
 
-Le workflow `.github/workflows/release.yml` compile et publie automatiquement dans **GitHub Releases** :
-- Windows : `.exe` (NSIS + Portable)
-- macOS : `.dmg` (Universal Intel + Apple Silicon)
-- Linux : `.AppImage` et `.deb` (x64 + arm64)
-- Android / Samsung : `.apk`
+À chaque push sur `main`, GitHub Actions compile et publie automatiquement dans **GitHub Releases** :
+- **Windows** : `VoxLink-Windows-Setup.exe`
+- **macOS** (Intel & Apple Silicon) : `VoxLink-macOS-Universal.zip`
+- **Linux** (toutes distributions) : `VoxLink-Linux.AppImage`
+- **Samsung / Android** : `VoxLink-Android-Samsung.apk`
 
 Pour déclencher la première release après avoir créé votre dépôt public GitHub :
 

@@ -66,13 +66,12 @@ jobs:
         with:
           name: desktop-${{ matrix.os }}
           path: |
-            release/*.exe
-            release/*.dmg
-            release/*.zip
-            release/*.AppImage
-            release/*.deb
-            release/*.yml
-            release/*.blockmap
+            release/VoxLink-Windows-Setup.exe
+            release/VoxLink-macOS-Universal.zip
+            release/VoxLink-Linux.AppImage
+            release/latest.yml
+            release/latest-mac.yml
+            release/latest-linux.yml
           if-no-files-found: ignore
 
   build-android:
@@ -113,13 +112,13 @@ jobs:
       - name: Rename APK
         run: |
           mkdir -p release
-          cp android/app/build/outputs/apk/debug/app-debug.apk release/VoxLink-PTT-Android-Samsung.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk release/VoxLink-Android-Samsung.apk
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4
         with:
           name: android-apk
-          path: release/VoxLink-PTT-Android-Samsung.apk
+          path: release/VoxLink-Android-Samsung.apk
 
   publish-release:
     name: Publish GitHub Release (${{ needs.prepare.outputs.tag }})
@@ -136,6 +135,18 @@ jobs:
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: VoxLink PTT ${{ needs.prepare.outputs.tag }}
+          body: |
+            ### Télécharger VoxLink PTT (${{ needs.prepare.outputs.tag }})
+
+            Choisissez simplement le fichier correspondant à votre appareil :
+
+            | Plateforme | Fichier à télécharger |
+            | :--- | :--- |
+            | **Windows (10 / 11)** | [`VoxLink-Windows-Setup.exe`](https://github.com/Chichivvvv1/VoxORP/releases/download/${{ needs.prepare.outputs.tag }}/VoxLink-Windows-Setup.exe) |
+            | **macOS (Apple Silicon & Intel)** | [`VoxLink-macOS-Universal.zip`](https://github.com/Chichivvvv1/VoxORP/releases/download/${{ needs.prepare.outputs.tag }}/VoxLink-macOS-Universal.zip) |
+            | **Linux (AppImage universel)** | [`VoxLink-Linux.AppImage`](https://github.com/Chichivvvv1/VoxORP/releases/download/${{ needs.prepare.outputs.tag }}/VoxLink-Linux.AppImage) |
+            | **Samsung / Android** | [`VoxLink-Android-Samsung.apk`](https://github.com/Chichivvvv1/VoxORP/releases/download/${{ needs.prepare.outputs.tag }}/VoxLink-Android-Samsung.apk) |
+
+            *Les fichiers `.yml` servent uniquement aux mises à jour automatiques en arrière-plan (ne pas les télécharger).*
           files: artifacts/*
           make_latest: true
-          generate_release_notes: true
