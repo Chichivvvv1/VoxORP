@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import { collection, doc, onSnapshot } from 'firebase/firestore';
 import {
   Radio,
@@ -38,7 +38,7 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SalonMembersPanel } from './components/SalonMembersPanel';
 import { WaveformVisualizer } from './components/WaveformVisualizer';
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from './firebase';
+import { auth, db, handleFirestoreError, OperationType, signInWithGooglePopup } from './firebase';
 import { MqttWsClient } from './network/mqttWsClient';
 import {
   createHiddenSalon,
@@ -1075,20 +1075,34 @@ export default function App() {
     }
   };
 
+  const isLocalHostOrFile =
+    typeof window !== 'undefined' &&
+    (window.location.protocol === 'file:' ||
+      window.location.hostname === 'localhost' ||
+      window.location.hostname === '127.0.0.1');
+
   const handleSignIn = async () => {
     setAuthBusy(true);
     try {
-      await signInWithPopup(auth, googleProvider);
+      await signInWithGooglePopup();
       showNotice('Compte connecté avec succès.');
     } catch (err) {
       const code = (err as { code?: string })?.code || '';
       if (code === 'auth/popup-closed-by-user') {
-        showNotice('Connexion annulée.');
+        showNotice(
+          isLocalHostOrFile
+            ? 'Si la fenêtre Google affichait « The requested action is invalid », ajoutez « localhost » dans Firebase Console → Authentication → Paramètres → Domaines autorisés.'
+            : 'Connexion annulée.'
+        );
+      } else if (code === 'auth/popup-blocked') {
+        showNotice('La fenêtre de connexion Google a été bloquée par le navigateur.');
       } else if (
         code === 'auth/operation-not-supported-in-this-environment' ||
         code === 'auth/unauthorized-domain'
       ) {
-        showNotice('Connexion Google disponible depuis la version web/PWA sécurisée (HTTPS).');
+        showNotice(
+          'Domaine non autorisé pour Google Auth : ajoutez « localhost » dans Firebase Console ou utilisez la version PWA Web.'
+        );
       } else {
         showNotice('Impossible de connecter le compte Google pour le moment.');
       }
@@ -1275,6 +1289,11 @@ export default function App() {
                 <LogIn className="h-4 w-4" />
                 <span>{authBusy ? 'Connexion…' : 'Se connecter avec Google'}</span>
               </button>
+              {isLocalHostOrFile && (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Astuce app installée : vérifiez que <code className="font-mono">localhost</code> est ajouté dans Firebase Console → Authentication → Paramètres → Domaines autorisés.
+                </p>
+              )}
             </div>
           )}
 
