@@ -1,0 +1,39 @@
+appId: com.voxlink.ptt
+appName: VoxLink PTT
+copyright: Copyright © 2026 VoxLink
+directories:
+  output: release
+files:
+  - dist/**/*
+  - electron/**/*
+  - public/pwa-192x192.png
+  - public/pwa-512x512.png
+  - public/icon.svg
+extraMetadata:
+  main: electron/main.cjs
+mac:
+  category: public.app-category.social-networking
+  target:
+    - target: dmg
+      arch:
+        - universal
+  extendInfo:
+    NSMicrophoneUsageDescription: VoxLink PTT a besoin du microphone pour vos transmissions vocales en direct.
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+linux:
+  category: AudioVideo;Network
+  maintainer: VoxLink <chichivvvv@outlook.fr>
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64

@@ -1,0 +1,6 @@
+{
+  "name": "VoxLink PTT",
+  "description": "Talkie-walkie temps réel multi-plateforme (Samsung, ChromeOS, Windows, Linux, macOS) avec touche PTT personnalisable et écoute en arrière-plan.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
